@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../db/prisma.js";
-import type { EmailProvider } from "../../email/providers/EmailProvider.js";
+import type { EmailProvider, VerifiedWebhookEvent } from "../../email/providers/EmailProvider.js";
 import { upsertSuppression } from "../suppressions/domain.js";
 import { recomputeCampaignStats } from "../analytics/service.js";
 import { config } from "../../config/index.js";
@@ -23,9 +23,17 @@ export async function ingestWebhook(
   provider: EmailProvider,
   input: { rawBody: string; headers: Record<string, string | undefined> }
 ) {
+  if (config.emailProvider === "acs") throw new Error("Resend webhook disabled");
   const verified = await provider.verifyWebhook(input);
   const webhookId = input.headers["svix-id"];
   if (!webhookId) throw new Error("Missing svix-id");
+  if (webhookId.startsWith("acs:") || verified.emailId?.startsWith("acs:"))
+    throw new Error("Reserved event namespace");
+  return recordVerifiedEvent(webhookId, verified);
+}
+
+// The event and its processing job commit together before the queue receipt is acknowledged.
+export async function recordVerifiedEvent(webhookId: string, verified: VerifiedWebhookEvent) {
   const existing = await prisma.emailEvent.findUnique({ where: { webhookId } });
   if (existing) return { duplicate: true, id: existing.id };
   let event;
@@ -76,6 +84,7 @@ export async function processWebhookEvent(eventId: string): Promise<void> {
     )
       return null;
     const event = await tx.emailEvent.findUniqueOrThrow({ where: { id: eventId } });
+    const acs = event.webhookId.startsWith("acs:");
     const recipientMatch = event.campaignRecipientId
       ? await tx.campaignRecipient.findUnique({ where: { id: event.campaignRecipientId } })
       : event.providerEmailId
@@ -84,7 +93,14 @@ export async function processWebhookEvent(eventId: string): Promise<void> {
           })
         : null;
     if (!recipientMatch) {
-      if (isTestSendEvent(event.payload)) {
+      const isTest =
+        acs && event.providerEmailId
+          ? await tx.testSendRecord.findFirst({
+              where: { providerEmailId: event.providerEmailId },
+              select: { id: true },
+            })
+          : isTestSendEvent(event.payload);
+      if (isTest) {
         await tx.emailEvent.update({
           where: { id: event.id },
           data: {
@@ -136,6 +152,20 @@ export async function processWebhookEvent(eventId: string): Promise<void> {
       });
       return null;
     }
+    if (acs && event.recipientEmail && event.recipientEmail !== recipientMatch.emailNormalized) {
+      await tx.emailEvent.update({
+        where: { id: event.id },
+        data: {
+          reconciliationStatus: "DEAD_LETTER",
+          processingError: "ACS recipient mismatch",
+          processedAt: new Date(),
+          deadLetteredAt: new Date(),
+          nextReconcileAt: null,
+        },
+      });
+      return null;
+    }
+    const suppressionSource = acs ? "SYSTEM" : "RESEND";
     await tx.emailEvent.update({
       where: { id: event.id },
       data: { reconciliationStatus: "MATCHED", campaignRecipientId: recipientMatch.id },
@@ -248,7 +278,7 @@ export async function processWebhookEvent(eventId: string): Promise<void> {
         await upsertSuppression(tx, {
           email: recipient.email,
           reason: bounce.suppressionReason,
-          source: "RESEND",
+          source: suppressionSource,
           campaignId: recipient.campaignId,
           campaignRecipientId: recipient.id,
           details: {
@@ -278,7 +308,7 @@ export async function processWebhookEvent(eventId: string): Promise<void> {
         await upsertSuppression(tx, {
           email: recipient.email,
           reason: "COMPLAINT",
-          source: "RESEND",
+          source: suppressionSource,
           campaignId: recipient.campaignId,
           campaignRecipientId: recipient.id,
           details: { webhookId: event.webhookId },
@@ -303,7 +333,7 @@ export async function processWebhookEvent(eventId: string): Promise<void> {
         await upsertSuppression(tx, {
           email: recipient.email,
           reason: "PROVIDER_SUPPRESSED",
-          source: "RESEND",
+          source: suppressionSource,
           campaignId: recipient.campaignId,
           campaignRecipientId: recipient.id,
           details: { webhookId: event.webhookId },

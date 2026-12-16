@@ -14,6 +14,30 @@ readonly web_app="ca-homix-mkt-${environment_name}-web"
 readonly worker_app="ca-homix-mkt-${environment_name}-worker"
 readonly migration_job="caj-homix-mkt-${environment_name}-migrate"
 
+acs_settings='{}'
+if [[ "$(printf '%s' "${resource_group}" | tr '[:upper:]' '[:lower:]')" == "rg-homix-mkt-dev-centralus" ]]; then
+  [[ "${environment_name}" == dev && "${EMAIL_PROVIDER:-acs}" == acs && "${EMAIL_DELIVERY_MODE:-disabled}" == disabled && "${HOMIX_BASE_URL:-}" == https://marketing.homixny.com ]] || {
+    echo "Homix marketing releases require disabled ACS delivery on the existing site." >&2
+    exit 1
+  }
+  # Preserve only allowlisted non-secret settings. Missing, duplicate or divergent values block rollout.
+  read_campaign_settings() {
+    az containerapp show --resource-group "${resource_group}" --name "$1" -o json \
+      --query 'properties.template.containers[0].env[?contains(`["EMAIL_PROVIDER","EMAIL_DELIVERY_MODE","ACS_ENDPOINT","ACS_RESOURCE_ID","ACS_SENDER","ACS_QUEUE_URL","ACS_CUTOVER_AT"]`, name)].{key:name,value:value}' |
+      jq -ceS 'select(length == 7 and all(.[]; .value | type == "string" and length > 0))
+        | from_entries | select(length == 7 and .EMAIL_PROVIDER == "acs" and .EMAIL_DELIVERY_MODE == "disabled")'
+  }
+  acs_settings="$(read_campaign_settings "${web_app}")"
+  worker_settings="$(read_campaign_settings "${worker_app}")"
+  [[ -n "${acs_settings}" && "${acs_settings}" == "${worker_settings}" ]] || {
+    echo "Web and worker ACS settings must agree." >&2
+    exit 1
+  }
+  USE_RESEND_SECRETS=false
+  USE_PREVIOUS_RESEND_WEBHOOK_SECRET=false
+  RESEND_WEBHOOK_PREVIOUS_SECRET_EXPIRES_AT=''
+fi
+
 current_web_image="$(az containerapp show --resource-group "${resource_group}" --name "${web_app}" --query properties.template.containers[0].image -o tsv)"
 current_worker_image="$(az containerapp show --resource-group "${resource_group}" --name "${worker_app}" --query properties.template.containers[0].image -o tsv)"
 : "${AZURE_ACR_NAME:?AZURE_ACR_NAME is required}"
@@ -27,7 +51,7 @@ az deployment group create --only-show-errors \
   --name "homix-release-${environment_name}-${GITHUB_RUN_ID:-local}" \
   --template-file infra/main.bicep \
   --output none \
-  --parameters environment="${environment_name}" deploymentTier="${DEPLOYMENT_TIER:-starter}" enableZoneRedundantHa="${ENABLE_ZONE_REDUNDANT_HA:-false}" postgresBackupRetentionDays="${POSTGRES_BACKUP_RETENTION_DAYS:-7}" enableGeoRedundantBackup="${ENABLE_GEO_REDUNDANT_BACKUP:-false}" storageSkuName="${STORAGE_SKU_NAME:-Standard_LRS}" acrName="${AZURE_ACR_NAME}" entraTenantId="${ENTRA_TENANT_ID}" entraClientId="${ENTRA_CLIENT_ID}" baseUrl="${HOMIX_BASE_URL}" customDomainName="${HOMIX_CUSTOM_DOMAIN:-}" customDomainManagedCertificateName="${AZURE_MANAGED_CERTIFICATE_NAME:-}" bootstrapAdminEmails="${BOOTSTRAP_ADMIN_EMAILS}" companyPostalAddress="${COMPANY_POSTAL_ADDRESS:-REQUIRED_BEFORE_LIVE_SEND}" alertEmail="${ALERT_EMAIL:-}" useResendSecrets="${USE_RESEND_SECRETS:-false}" useEntraClientSecret="${USE_ENTRA_CLIENT_SECRET:-false}" emailDeliveryMode="${EMAIL_DELIVERY_MODE:-disabled}" emailTestAllowlist="${EMAIL_TEST_ALLOWLIST:-}" \
+  --parameters acsSettings="${acs_settings}" environment="${environment_name}" deploymentTier="${DEPLOYMENT_TIER:-starter}" enableZoneRedundantHa="${ENABLE_ZONE_REDUNDANT_HA:-false}" postgresBackupRetentionDays="${POSTGRES_BACKUP_RETENTION_DAYS:-7}" enableGeoRedundantBackup="${ENABLE_GEO_REDUNDANT_BACKUP:-false}" storageSkuName="${STORAGE_SKU_NAME:-Standard_LRS}" acrName="${AZURE_ACR_NAME}" entraTenantId="${ENTRA_TENANT_ID}" entraClientId="${ENTRA_CLIENT_ID}" baseUrl="${HOMIX_BASE_URL}" customDomainName="${HOMIX_CUSTOM_DOMAIN:-}" customDomainManagedCertificateName="${AZURE_MANAGED_CERTIFICATE_NAME:-}" bootstrapAdminEmails="${BOOTSTRAP_ADMIN_EMAILS}" companyPostalAddress="${COMPANY_POSTAL_ADDRESS:-REQUIRED_BEFORE_LIVE_SEND}" alertEmail="${ALERT_EMAIL:-}" useResendSecrets="${USE_RESEND_SECRETS:-false}" useEntraClientSecret="${USE_ENTRA_CLIENT_SECRET:-false}" emailDeliveryMode="${EMAIL_DELIVERY_MODE:-disabled}" emailTestAllowlist="${EMAIL_TEST_ALLOWLIST:-}" \
   --parameters useHomixPortalIntegration="${USE_HOMIX_PORTAL_INTEGRATION:-false}" homixPortalCompaniesJson="${homix_portal_companies_json}" \
   --parameters containerImage="${new_image}" migrationContainerImage="${new_image}" webContainerImage="${current_web_image}" workerContainerImage="${current_worker_image}" usePreviousResendWebhookSecret="${USE_PREVIOUS_RESEND_WEBHOOK_SECRET:-false}" resendWebhookPreviousSecretExpiresAt="${RESEND_WEBHOOK_PREVIOUS_SECRET_EXPIRES_AT:-}" usePreviousUnsubscribeSigningSecret="${USE_PREVIOUS_UNSUBSCRIBE_SIGNING_SECRET:-false}" unsubscribePreviousSigningSecretExpiresAt="${UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET_EXPIRES_AT:-}" oneKeyProvider="${ONEKEY_PROVIDER:-disabled}" bboListingApiBaseUrl="${BBO_LISTING_API_BASE_URL:-}" oneKeyMediaAllowedOrigins="${ONEKEY_MEDIA_ALLOWED_ORIGINS:-}" useBboMarketingApiKey="${USE_BBO_MARKETING_API_KEY:-false}" useMlsGridAccessToken="${USE_MLS_GRID_ACCESS_TOKEN:-false}" oneKeySyncEnabled="${ONEKEY_SYNC_ENABLED:-false}" aiProvider="${AI_PROVIDER:-disabled}" useOpenAiApiKey="${USE_OPENAI_API_KEY:-false}" openAiModel="${OPENAI_MODEL:-gpt-5-mini}" openAiBaseUrl="${OPENAI_BASE_URL:-https://api.openai.com/v1}"
 

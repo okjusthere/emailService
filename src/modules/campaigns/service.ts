@@ -1,6 +1,17 @@
 import { CampaignStatus, Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import {
+  assertCurrentCampaign,
+  assertDeliveryEnabled,
+  campaignSenderEmail,
+  hasCurrentTest,
+  latestSuccessfulTest,
+  matchesProvider,
+  providerStamp,
+  testKeyPrefix,
+  uncertainOperationId,
+} from "./cutover.js";
 import { config } from "../../config/index.js";
 import { inTransaction } from "../../db/transactions.js";
 import { prisma } from "../../db/prisma.js";
@@ -18,6 +29,8 @@ import { audienceFilterSchema, paginationSchema } from "../../shared/schemas.js"
 import { resolveAudienceContacts } from "../audiences/service.js";
 import type { ActorContext } from "../audit/service.js";
 import { writeAudit } from "../audit/service.js";
+import { claimAcsSlot, applyAcsCooldown } from "../delivery/acsQuota.js";
+import { submissionFailure } from "../delivery/retry.js";
 import { localDate } from "../delivery/quota.js";
 import { assertCampaignTransition, isCampaignEditable } from "./stateMachine.js";
 import { campaignInputSchema } from "./schemas.js";
@@ -112,7 +125,7 @@ function snapshotFromCampaign(
     },
     sender: {
       fromName: portalIdentity?.companyName ?? campaign.senderProfile.fromName,
-      fromEmail: campaign.senderProfile.fromEmail,
+      fromEmail: campaignSenderEmail(campaign),
       replyTo,
     },
     company: {
@@ -138,6 +151,7 @@ async function campaignForRendering(id: string, tx: { campaign: typeof prisma.ca
     where: { id },
     include: {
       senderProfile: true,
+      testSends: latestSuccessfulTest(),
       replyToAgent: true,
       listing: { include: { agent: true, assets: { orderBy: { sortOrder: "asc" } } } },
     },
@@ -158,7 +172,7 @@ function assertLiveReady(
     );
   if (!snapshot.content.ctaUrl)
     throw new DomainError("CTA_URL_REQUIRED", "A listing or campaign CTA URL is required.", 409);
-  if (campaign.lastTestedVersion !== campaign.version || !campaign.lastSuccessfulTestAt)
+  if (!hasCurrentTest(campaign))
     throw new DomainError(
       "CURRENT_TEST_SEND_REQUIRED",
       "A successful test send is required for the current campaign version.",
@@ -290,6 +304,9 @@ export async function quickStartCampaign(
             }
           : {
               sourceApplication: null,
+              ...(config.emailProvider === "acs" && config.acsCutoverAt
+                ? { createdAt: { gte: new Date(config.acsCutoverAt) } }
+                : {}),
               updatedAt: { gte: new Date(Date.now() - QUICK_START_REUSE_HOURS * 3_600_000) },
             }),
       },
@@ -479,6 +496,7 @@ export async function testSendCampaign(
   clientRequestId: string,
   actor: ActorContext
 ) {
+  assertDeliveryEnabled();
   if (config.deliveryMode === "disabled")
     throw new DomainError(
       "DELIVERY_DISABLED",
@@ -512,6 +530,16 @@ export async function testSendCampaign(
       "Test send must use the current campaign version.",
       409
     );
+  assertCurrentCampaign(campaign);
+  if (
+    config.emailProvider === "acs" &&
+    (!campaign.senderProfile.isActive || campaign.senderProfile.verificationStatus !== "VERIFIED")
+  )
+    throw new DomainError(
+      "SENDER_NOT_VERIFIED",
+      "The sender profile is not active and verified.",
+      409
+    );
   const snapshot = snapshotFromCampaign(campaign);
   snapshot.content.subject = `[TEST] ${snapshot.content.subject}`;
   const testFullName = actorUser.displayName?.trim() || "Test Recipient";
@@ -525,40 +553,82 @@ export async function testSendCampaign(
     templateKey: campaign.templateKey,
   });
   const recipientHash = createHash("sha256").update(email).digest("hex");
-  const idempotencyKey = `test/${campaign.id}/version/${campaign.version}/actor/${actor.userId}/recipient/${recipientHash}/request/${clientRequestId}`;
+  const idempotencyKey = `${testKeyPrefix()}test/${campaign.id}/version/${campaign.version}/actor/${actor.userId}/recipient/${recipientHash}/request/${clientRequestId}`;
   const existing = await prisma.testSendRecord.findUnique({ where: { idempotencyKey } });
   if (existing?.success)
     return { accepted: true, providerEmailId: existing.providerEmailId, duplicate: true };
-  const result = await getEmailProvider().sendSingle(
-    {
-      from: `${snapshot.sender.fromName} <${snapshot.sender.fromEmail}>`,
-      to: email,
-      replyTo: snapshot.sender.replyTo,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
-      headers: { "X-Homix-Test": "true" },
-      tags: [
-        { name: "campaign_id", value: campaign.id },
-        { name: "test", value: "true" },
-      ],
-    },
-    { idempotencyKey }
-  );
+  const record = {
+    campaignId: id,
+    campaignVersion: version,
+    recipientMasked: maskEmail(email),
+    templateVersion: snapshot.templateVersion,
+    idempotencyKey,
+    clientRequestId,
+    createdByUserId: actor.userId,
+  };
+  if (config.emailProvider === "acs") {
+    // Reserve before the network call. A crash after submission must not make this key replayable.
+    await inTransaction(async (tx) => {
+      const claimed = await tx.testSendRecord.createMany({
+        data: [{ ...record, success: false }],
+        skipDuplicates: true,
+      });
+      if (!claimed.count)
+        throw new DomainError(
+          "TEST_ALREADY_ATTEMPTED",
+          "This test was already attempted. Check its outcome before sending another.",
+          409
+        );
+      const wait = await claimAcsSlot(tx);
+      if (wait)
+        throw new DomainError(
+          "ACS_RATE_LIMIT",
+          "Email sending is busy. Please retry after the indicated time.",
+          429,
+          { retryAt: wait.toISOString() }
+        );
+    });
+  }
+  const result = await getEmailProvider()
+    .sendSingle(
+      {
+        from: `${snapshot.sender.fromName} <${snapshot.sender.fromEmail}>`,
+        to: email,
+        replyTo: snapshot.sender.replyTo,
+        subject: rendered.subject,
+        html: rendered.html,
+        text: rendered.text,
+        headers: { "X-Homix-Test": "true" },
+        tags: [
+          { name: "campaign_id", value: campaign.id },
+          { name: "test", value: "true" },
+        ],
+      },
+      { idempotencyKey }
+    )
+    .catch(async (error: unknown) => {
+      if (config.emailProvider === "acs" && submissionFailure(error).code === "ACS_RATE_LIMIT") {
+        const wait = await applyAcsCooldown(error);
+        await prisma.testSendRecord.deleteMany({ where: { idempotencyKey, success: false } });
+        throw new DomainError(
+          "ACS_RATE_LIMIT",
+          "Email sending is busy. Please retry after the indicated time.",
+          429,
+          { retryAt: wait.toISOString() }
+        );
+      }
+      const providerEmailId = uncertainOperationId(error);
+      if (providerEmailId)
+        await prisma.testSendRecord.update({
+          where: { idempotencyKey },
+          data: { providerEmailId },
+        });
+      throw error;
+    });
   await inTransaction(async (tx) => {
     await tx.testSendRecord.upsert({
       where: { idempotencyKey },
-      create: {
-        campaignId: id,
-        campaignVersion: version,
-        recipientMasked: maskEmail(email),
-        templateVersion: snapshot.templateVersion,
-        providerEmailId: result.providerEmailId,
-        success: result.accepted,
-        idempotencyKey,
-        clientRequestId,
-        createdByUserId: actor.userId,
-      },
+      create: { ...record, providerEmailId: result.providerEmailId, success: result.accepted },
       update: {
         providerEmailId: result.providerEmailId,
         success: result.accepted,
@@ -593,6 +663,7 @@ export async function snapshotCampaign(
   scheduledAt?: Date,
   clientIdempotencyKey?: string
 ) {
+  assertDeliveryEnabled();
   const queued = await prisma.$transaction(
     async (tx) => {
       const keySuffix =
@@ -609,6 +680,7 @@ export async function snapshotCampaign(
           409,
           { currentVersion: campaign.version }
         );
+      assertCurrentCampaign(campaign);
       const priorJob = await tx.job.findUnique({ where: { uniqueKey } });
       if (
         priorJob &&
@@ -709,7 +781,7 @@ export async function snapshotCampaign(
         data: {
           status: nextStatus,
           scheduledAt,
-          contentSnapshot: snapshot as unknown as Prisma.InputJsonValue,
+          contentSnapshot: { ...snapshot, ...providerStamp() } as unknown as Prisma.InputJsonValue,
           audienceSnapshotSummary: {
             matched: recipients.length,
             eligible: eligibleCount,
@@ -764,6 +836,7 @@ export async function queueCampaignSnapshot(
   scheduledAt?: Date,
   clientIdempotencyKey?: string
 ) {
+  assertDeliveryEnabled();
   const keySuffix = clientIdempotencyKey?.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "default";
   const uniqueKey = `SNAPSHOT_CAMPAIGN/${id}/${keySuffix}`;
   return inTransaction(async (tx) => {
@@ -778,6 +851,7 @@ export async function queueCampaignSnapshot(
         409,
         { currentVersion: campaign.version }
       );
+    assertCurrentCampaign(campaign);
     const priorJob = await tx.job.findUnique({ where: { uniqueKey } });
     if (priorJob && campaign.status === CampaignStatus.SNAPSHOTTING) return campaign;
     if (campaign.status !== CampaignStatus.READY)
@@ -842,6 +916,7 @@ export async function publishCampaign(
   scheduledAt: Date | undefined,
   clientIdempotencyKey: string
 ) {
+  assertDeliveryEnabled();
   const keySuffix = clientIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
   if (!keySuffix)
     throw new DomainError("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required.", 400);
@@ -851,6 +926,7 @@ export async function publishCampaign(
     let campaign = await campaignForRendering(id, tx);
     if (!campaign || campaign.deletedAt)
       throw new DomainError("CAMPAIGN_NOT_FOUND", "Campaign not found.", 404);
+    assertCurrentCampaign(campaign);
     const priorJob = await tx.job.findUnique({ where: { uniqueKey } });
     if (
       priorJob &&
@@ -866,7 +942,7 @@ export async function publishCampaign(
       );
     if (!campaign.listingId)
       throw new DomainError("CAMPAIGN_LISTING_REQUIRED", "Choose a property before sending.", 409);
-    if (campaign.lastTestedVersion !== campaign.version || !campaign.lastSuccessfulTestAt)
+    if (!hasCurrentTest(campaign))
       throw new DomainError(
         "CURRENT_TEST_SEND_REQUIRED",
         "Send a successful test for the current email before continuing.",
@@ -1003,6 +1079,27 @@ export async function transitionCampaign(
     const campaign = await tx.campaign.findUnique({ where: { id } });
     if (!campaign || campaign.deletedAt)
       throw new DomainError("CAMPAIGN_NOT_FOUND", "Campaign not found.", 404);
+    if (action === "resume") {
+      assertDeliveryEnabled();
+      if (!matchesProvider(campaign))
+        throw new DomainError(
+          "CAMPAIGN_PROVIDER_CHANGED",
+          "Cannot resume an email frozen for another sender.",
+          409
+        );
+      if (
+        config.emailProvider === "acs" &&
+        (await tx.sendBatch.findFirst({
+          where: { campaignId: id, status: "MANUAL_REVIEW" },
+          select: { id: true },
+        }))
+      )
+        throw new DomainError(
+          "CAMPAIGN_REVIEW_REQUIRED",
+          "An administrator must reconcile an unconfirmed send before resuming.",
+          409
+        );
+    }
     assertCampaignTransition(campaign.status, target);
     const updated = await tx.campaign.update({ where: { id }, data: { status: target } });
     if (target === CampaignStatus.CANCELLED) {

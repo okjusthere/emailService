@@ -33,6 +33,12 @@ import {
   transitionCampaign,
   updateCampaign,
 } from "../../src/modules/campaigns/service.js";
+import {
+  campaignCheckoutAllowed,
+  latestSuccessfulTest,
+  providerStamp,
+} from "../../src/modules/campaigns/cutover.js";
+import { ACS_SLOT_KEY } from "../../src/modules/delivery/acsQuota.js";
 import { dispatchCampaign, executeReservedBatch } from "../../src/modules/delivery/service.js";
 import { resolveManualReview } from "../../src/modules/delivery/manualReview.js";
 import { localDate } from "../../src/modules/delivery/quota.js";
@@ -2514,6 +2520,359 @@ describe("PostgreSQL delivery invariants", () => {
       status: "PERMANENT_FAILED",
       lastErrorCode: "campaign_cancelled",
       failedCount: 2,
+    });
+  });
+  describe("ACS campaign cutover with an in-memory provider", () => {
+    class TestAzure extends FakeEmailProvider {
+      override async sendBatch(
+        messages: ProviderMessage[],
+        options: { idempotencyKey: string }
+      ): Promise<ProviderBatchResult> {
+        this.outbound.push({ messages, idempotencyKey: options.idempotencyKey });
+        if (this.mode === "permanent")
+          return { items: [{ index: 0, accepted: false, code: "ACS_HTTP_403" }] };
+        if (this.mode === "temporary")
+          throw Object.assign(new Error("throttled"), {
+            status: 429,
+            code: "ACS_RATE_LIMIT",
+            retryAfterSeconds: 300,
+          });
+        if (this.mode === "uncertain")
+          throw Object.assign(new Error("connection lost"), {
+            code: "ACS_UNCERTAIN",
+            providerRequestId: `acs:${randomUUID()}`,
+            timedOutAfterSubmit: true,
+          });
+        return { items: [{ index: 0, accepted: true, providerEmailId: `acs:${randomUUID()}` }] };
+      }
+    }
+
+    const resetSlot = () => prisma.systemSetting.deleteMany({ where: { key: ACS_SLOT_KEY } });
+    async function withAzure(run: (provider: TestAzure) => Promise<void>) {
+      const original = { ...config };
+      const provider = new TestAzure();
+      setEmailProviderForTest(provider);
+      try {
+        Object.assign(config, {
+          emailProvider: "acs",
+          deliveryMode: "live",
+          baseUrl: "https://marketing.homixny.com",
+          acsCutoverAt: new Date(Date.now() - 60_000).toISOString(),
+          acsSender: "donotreply@campaign.homixny.com",
+        });
+        await resetSlot();
+        await run(provider);
+      } finally {
+        await resetSlot();
+        Object.assign(config, original);
+        setEmailProviderForTest(undefined);
+      }
+    }
+
+    it("blocks disabled actions, legacy drafts, scheduled campaigns and retries", async () => {
+      await withAzure(async (provider) => {
+        const old = await createFixture(1, "SENDING");
+        const campaignId = old.campaign.id;
+        const { batchId } = await reserveAll(old);
+        await prisma.sendBatch.update({
+          where: { id: batchId },
+          data: { status: "TEMPORARY_FAILED" },
+        });
+        await executeReservedBatch(campaignId, batchId);
+        await prisma.campaign.update({ where: { id: campaignId }, data: { status: "SCHEDULED" } });
+        await dispatchCampaign({ campaignId });
+        await prisma.campaign.update({ where: { id: campaignId }, data: { status: "PAUSED" } });
+        await expect(transitionCampaign(campaignId, "resume", testActor())).rejects.toMatchObject({
+          code: "CAMPAIGN_PROVIDER_CHANGED",
+        });
+        const { campaign } = await createRenderableCampaign();
+        const { id, version } = campaign;
+        await prisma.campaign.update({
+          where: { id },
+          data: {
+            createdAt: new Date(0),
+            lastTestedVersion: version,
+            lastSuccessfulTestAt: new Date(),
+          },
+        });
+        const draft = await prisma.campaign.findUniqueOrThrow({
+          where: { id },
+          include: { senderProfile: true, testSends: latestSuccessfulTest() },
+        });
+        expect(campaignCheckoutAllowed(draft)).toBe(false);
+        await expect(
+          publishCampaign(id, testActor(), version, undefined, randomUUID())
+        ).rejects.toMatchObject({ code: "CAMPAIGN_PROVIDER_CHANGED" });
+        Object.assign(config, { deliveryMode: "disabled" });
+        await expect(
+          testSendCampaign(id, "integration@homixny.com", version, randomUUID(), testActor())
+        ).rejects.toMatchObject({ code: "DELIVERY_DISABLED" });
+        await expect(
+          publishCampaign(id, testActor(), version, undefined, randomUUID())
+        ).rejects.toMatchObject({ code: "DELIVERY_DISABLED" });
+        await expect(queueCampaignSnapshot(id, testActor(), version)).rejects.toMatchObject({
+          code: "DELIVERY_DISABLED",
+        });
+        await expect(snapshotCampaign(id, testActor(), version)).rejects.toMatchObject({
+          code: "DELIVERY_DISABLED",
+        });
+        await expect(transitionCampaign(campaignId, "resume", testActor())).rejects.toMatchObject({
+          code: "DELIVERY_DISABLED",
+        });
+        expect(provider.outbound).toHaveLength(0);
+      });
+    });
+
+    it("requires a new self-test and freezes the ACS address without changing reply-to, consent or unsubscribe", async () => {
+      await withAzure(async (provider) => {
+        const { campaign, agent, contacts, sender } = await createRenderableCampaign();
+        const { id, version } = campaign;
+        const checkout = async () =>
+          campaignCheckoutAllowed(
+            await prisma.campaign.findUniqueOrThrow({
+              where: { id },
+              include: { senderProfile: true, testSends: latestSuccessfulTest() },
+            })
+          );
+        await prisma.campaign.update({
+          where: { id },
+          data: { lastTestedVersion: version, lastSuccessfulTestAt: new Date() },
+        });
+        expect(await checkout()).toBe(false);
+        const key = randomUUID();
+        const test = () =>
+          testSendCampaign(id, "integration@homixny.com", version, key, testActor());
+        const results = await Promise.allSettled([test(), test()]);
+        expect(results.some((result) => result.status === "fulfilled")).toBe(true);
+        expect(provider.outbound).toHaveLength(1);
+        await expect(test()).resolves.toMatchObject({ duplicate: true });
+        expect(provider.outbound[0]?.messages[0]).toMatchObject({
+          from: `Homix Listings <${config.acsSender}>`,
+          replyTo: agent.email,
+          headers: { "X-Homix-Test": "true" },
+        });
+        expect(await checkout()).toBe(true);
+        Object.assign(config, { deliveryMode: "disabled" });
+        expect(await checkout()).toBe(false);
+        Object.assign(config, { deliveryMode: "live" });
+        await publishCampaign(id, testActor(), version, undefined, key);
+        const queued = await snapshotCampaign(id, testActor(), version, undefined, key);
+        expect(queued).toMatchObject({
+          eligibleCount: 1,
+          suppressedCount: 3,
+          contentSnapshot: {
+            sender: { fromEmail: config.acsSender, replyTo: agent.email },
+            ...providerStamp(),
+          },
+        });
+        await prisma.senderProfile.update({
+          where: { id: sender.id },
+          data: { sendWindowEnd: "24:00" },
+        });
+        await prisma.systemSetting.update({
+          where: { key: "GLOBAL_SEND_PAUSED" },
+          data: { value: false },
+        });
+        await prisma.systemSetting.update({
+          where: { key: "RECOVERY_GUARD" },
+          data: { value: { required: false } },
+        });
+        try {
+          await dispatchCampaign({ campaignId: id });
+          const pending = await prisma.sendBatch.findFirstOrThrow({ where: { campaignId: id } });
+          expect(pending).toMatchObject({ attemptCount: 0, status: "PREPARING" });
+          expect(provider.outbound).toHaveLength(1);
+          expect(
+            await prisma.job.count({
+              where: { uniqueKey: { startsWith: `DISPATCH_CAMPAIGN/${id}/acs-slot-` } },
+            })
+          ).toBe(1);
+          await resetSlot();
+          await executeReservedBatch(id, pending.id);
+          await dispatchCampaign({ campaignId: id });
+        } finally {
+          await prisma.systemSetting.update({
+            where: { key: "GLOBAL_SEND_PAUSED" },
+            data: { value: true },
+          });
+          await prisma.systemSetting.update({
+            where: { key: "RECOVERY_GUARD" },
+            data: { value: { required: true } },
+          });
+        }
+        expect(provider.outbound).toHaveLength(2);
+        expect(provider.outbound[1]?.messages).toHaveLength(1);
+        expect(provider.outbound[1]?.messages[0]).toMatchObject({
+          from: `Homix Listings <${config.acsSender}>`,
+          to: contacts[0]!.email,
+          replyTo: agent.email,
+          headers: {
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+            "List-Unsubscribe": expect.stringContaining(
+              "marketing.homixny.com/api/public/unsubscribe/one-click"
+            ),
+          },
+        });
+        expect(
+          await prisma.sendBatch.findFirstOrThrow({ where: { campaignId: id } })
+        ).toMatchObject({
+          status: "ACCEPTED",
+          trackingSnapshot: {
+            provider: "acs",
+            domain: "campaign.homixny.com",
+            openTrackingEnabled: null,
+            clickTrackingEnabled: null,
+          },
+        });
+      });
+    });
+
+    it("shares a single slot between sender profiles and pauses identity failures without harming recipients", async () => {
+      await withAzure(async (provider) => {
+        provider.mode = "permanent";
+        const tasks = await Promise.all(
+          [1, 2].map(async () => {
+            const { campaign, sender } = await createFixture(1, "SENDING");
+            const campaignId = campaign.id;
+            await prisma.campaign.update({
+              where: { id: campaignId },
+              data: {
+                contentSnapshot: {
+                  ...frozenContent,
+                  ...providerStamp(),
+                  sender: { ...frozenContent.sender, fromEmail: config.acsSender },
+                },
+              },
+            });
+            const { batchId } = (await reserveCampaignRecipients({
+              campaignId,
+              senderProfileId: sender.id,
+              localDate: localDate(new Date(), sender.timezone),
+              timezone: sender.timezone,
+              effectiveLimit: 100,
+              requested: 1,
+              acsCutoverAt: new Date(config.acsCutoverAt),
+            }))!;
+            return { campaignId, batchId };
+          })
+        );
+        const results = await Promise.all(
+          tasks.map((t) => executeReservedBatch(t.campaignId, t.batchId))
+        );
+        expect(results.filter((r) => r === "deferred")).toHaveLength(1);
+        expect(provider.outbound).toHaveLength(1);
+        const first = tasks[results.findIndex((r) => r !== "deferred")]!;
+        expect(
+          await prisma.campaign.findUniqueOrThrow({ where: { id: first.campaignId } })
+        ).toMatchObject({ status: "PAUSED", failedCount: 0 });
+        expect(
+          await prisma.campaignRecipient.findFirstOrThrow({
+            where: { campaignId: first.campaignId },
+          })
+        ).toMatchObject({
+          sendState: "PENDING",
+          attemptCount: 0,
+          sendBatchId: null,
+          acceptedAt: null,
+        });
+        expect(
+          await prisma.sendBatch.findUniqueOrThrow({ where: { id: first.batchId } })
+        ).toMatchObject({ lastErrorCode: "ACS_HTTP_403", failedCount: 0 });
+        const { campaign } = await createRenderableCampaign();
+        await expect(
+          testSendCampaign(
+            campaign.id,
+            "integration@homixny.com",
+            campaign.version,
+            randomUUID(),
+            testActor()
+          )
+        ).rejects.toMatchObject({ code: "ACS_RATE_LIMIT", status: 429 });
+        expect(await prisma.testSendRecord.count({ where: { campaignId: campaign.id } })).toBe(0);
+      });
+    });
+
+    it("retries only explicit ACS throttles in place and quarantines lost acknowledgements", async () => {
+      await withAzure(async (provider) => {
+        const { campaign, sender } = await createFixture(1, "SENDING");
+        const campaignId = campaign.id;
+        await prisma.campaign.update({
+          where: { id: campaignId },
+          data: {
+            contentSnapshot: {
+              ...frozenContent,
+              ...providerStamp(),
+              sender: { ...frozenContent.sender, fromEmail: config.acsSender },
+            },
+          },
+        });
+        const reserve = () =>
+          reserveCampaignRecipients({
+            campaignId,
+            senderProfileId: sender.id,
+            localDate: localDate(new Date(), sender.timezone),
+            timezone: sender.timezone,
+            effectiveLimit: 100,
+            requested: 1,
+            acsCutoverAt: new Date(config.acsCutoverAt),
+          });
+        const { batchId } = (await reserve())!;
+        const submit = () => executeReservedBatch(campaignId, batchId);
+        Object.assign(config, { deliveryMode: "disabled" });
+        await submit();
+        expect(provider.outbound).toHaveLength(0);
+        Object.assign(config, { deliveryMode: "live" });
+        provider.mode = "temporary";
+        await submit();
+        expect(await reserve()).toBeNull();
+        await submit();
+        expect(provider.outbound).toHaveLength(1);
+        await prisma.sendBatch.update({
+          where: { id: batchId },
+          data: { nextAttemptAt: new Date(0) },
+        });
+        const setting = await prisma.systemSetting.findUniqueOrThrow({
+          where: { key: ACS_SLOT_KEY },
+        });
+        expect(Date.parse(String(setting.value))).toBeGreaterThan(Date.now() + 290000);
+        await expect(submit()).resolves.toBe("deferred");
+        expect(await prisma.sendAttempt.count({ where: { sendBatchId: batchId } })).toBe(1);
+        await resetSlot();
+        provider.mode = "uncertain";
+        await Promise.all([submit(), submit()]);
+        await submit();
+        expect(provider.outbound).toHaveLength(2);
+        expect(provider.outbound[1]?.idempotencyKey).toBe(provider.outbound[0]?.idempotencyKey);
+        expect(await prisma.sendBatch.findUniqueOrThrow({ where: { id: batchId } })).toMatchObject({
+          status: "MANUAL_REVIEW",
+          lastErrorCode: "ACS_UNCERTAIN",
+        });
+        const uncertain = await prisma.sendAttempt.findFirstOrThrow({
+          where: { sendBatchId: batchId, outcome: "UNCERTAIN" },
+        });
+        expect(uncertain.providerRequestId).toMatch(/^acs:/);
+        expect(
+          await prisma.campaignRecipient.findFirstOrThrow({ where: { sendBatchId: batchId } })
+        ).toMatchObject({
+          sendState: "MANUAL_REVIEW",
+          acceptedAt: null,
+          resendEmailId: uncertain.providerRequestId,
+        });
+        expect(
+          await prisma.campaign.findUniqueOrThrow({ where: { id: campaignId } })
+        ).toMatchObject({ status: "PAUSED" });
+        await expect(transitionCampaign(campaignId, "resume", testActor())).rejects.toMatchObject({
+          code: "CAMPAIGN_REVIEW_REQUIRED",
+        });
+        await expect(
+          resolveManualReview(
+            batchId,
+            { action: "SAFE_RETRY", reason: "Unconfirmed provider outcome" },
+            testActor()
+          )
+        ).rejects.toMatchObject({ code: "UNSAFE_PROVIDER_RETRY" });
+        expect(await reserve()).toBeNull();
+      });
     });
   });
 });

@@ -52,6 +52,8 @@ param useHomixPortalIntegration bool = false
 param homixPortalCompaniesJson string = '{}'
 @allowed(['disabled', 'sandbox', 'live'])
 param emailDeliveryMode string = 'disabled'
+@description('Existing non-secret ACS settings shared by the Homix marketing web and worker apps.')
+param acsSettings object = {}
 @description('Comma-separated normalized recipient addresses allowed while delivery is in sandbox mode.')
 param emailTestAllowlist string = ''
 param baseUrl string
@@ -91,6 +93,29 @@ param webMaxReplicas int = deploymentTier == 'production' ? 3 : 2
 param workerMinReplicas int = 1
 param workerMaxReplicas int = 1
 
+// The public marketing site runs in the dev-named group. Never inherit legacy release defaults here.
+var homixCampaign = resourceGroup().name =~ 'rg-homix-mkt-dev-centralus'
+var campaignReady = !contains([
+  environment == 'dev'
+  emailDeliveryMode == 'disabled'
+  baseUrl == 'https://marketing.homixny.com'
+  acsSettings.?EMAIL_PROVIDER == 'acs'
+  acsSettings.?EMAIL_DELIVERY_MODE == 'disabled'
+  contains(['donotreply@campaign.homixny.com', 'listings@campaign.homixny.com'], acsSettings.?ACS_SENDER ?? '')
+  !empty(acsSettings.?ACS_ENDPOINT ?? '')
+  !empty(acsSettings.?ACS_RESOURCE_ID ?? '')
+  !empty(acsSettings.?ACS_QUEUE_URL ?? '')
+  !empty(acsSettings.?ACS_CUTOVER_AT ?? '')
+], false)
+var mailProvider = homixCampaign ? (campaignReady ? 'acs' : fail('Homix marketing requires matching disabled ACS settings.')) : 'resend'
+var campaignEnv = homixCampaign ? [
+  { name: 'ACS_ENDPOINT', value: acsSettings.ACS_ENDPOINT }
+  { name: 'ACS_RESOURCE_ID', value: acsSettings.ACS_RESOURCE_ID }
+  { name: 'ACS_SENDER', value: acsSettings.ACS_SENDER }
+  { name: 'ACS_QUEUE_URL', value: acsSettings.ACS_QUEUE_URL }
+  { name: 'ACS_CUTOVER_AT', value: acsSettings.ACS_CUTOVER_AT }
+] : []
+
 var postgresHaMode = enableZoneRedundantHa ? 'ZoneRedundant' : 'Disabled'
 
 var namePrefix = 'homix-mkt-${environment}'
@@ -119,10 +144,10 @@ var commonSecrets = concat([
   { name: 'direct-database-url', keyVaultUrl: '${vault.properties.vaultUri}secrets/postgres-direct-url', identity: identity.id }
   { name: 'session-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/session-secret', identity: identity.id }
   { name: 'unsubscribe-signing-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/unsubscribe-signing-secret', identity: identity.id }
-], useResendSecrets ? [
+], !homixCampaign && useResendSecrets ? [
   { name: 'resend-api-key', keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-api-key', identity: identity.id }
   { name: 'resend-webhook-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-webhook-secret', identity: identity.id }
-] : [], usePreviousResendWebhookSecret ? [
+] : [], !homixCampaign && usePreviousResendWebhookSecret ? [
   { name: 'resend-webhook-previous-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-webhook-previous-secret', identity: identity.id }
 ] : [], usePreviousUnsubscribeSigningSecret ? [
   { name: 'unsubscribe-previous-signing-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/unsubscribe-previous-signing-secret', identity: identity.id }
@@ -147,8 +172,8 @@ var commonEnv = concat([
   { name: 'AUTO_PROVISION_USERS', value: 'false' }
   { name: 'ALLOWED_EMAIL_DOMAINS', value: 'homixny.com' }
   { name: 'DEV_BYPASS_AUTH', value: 'false' }
-  { name: 'EMAIL_PROVIDER', value: 'resend' }
-  { name: 'EMAIL_DELIVERY_MODE', value: emailDeliveryMode }
+  { name: 'EMAIL_PROVIDER', value: mailProvider }
+  { name: 'EMAIL_DELIVERY_MODE', value: homixCampaign ? 'disabled' : emailDeliveryMode }
   { name: 'EMAIL_TEST_ALLOWLIST', value: emailTestAllowlist }
   { name: 'STORAGE_PROVIDER', value: 'azure' }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
@@ -174,7 +199,7 @@ var commonEnv = concat([
   { name: 'AI_PROVIDER', value: aiProvider }
   { name: 'OPENAI_MODEL', value: openAiModel }
   { name: 'OPENAI_BASE_URL', value: openAiBaseUrl }
-], useResendSecrets ? [{ name: 'RESEND_API_KEY', secretRef: 'resend-api-key' }, { name: 'RESEND_WEBHOOK_SECRET', secretRef: 'resend-webhook-secret' }] : [], usePreviousResendWebhookSecret ? [{ name: 'RESEND_WEBHOOK_PREVIOUS_SECRET', secretRef: 'resend-webhook-previous-secret' }, { name: 'RESEND_WEBHOOK_PREVIOUS_SECRET_EXPIRES_AT', value: resendWebhookPreviousSecretExpiresAt }] : [], usePreviousUnsubscribeSigningSecret ? [{ name: 'UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET', secretRef: 'unsubscribe-previous-signing-secret' }, { name: 'UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET_EXPIRES_AT', value: unsubscribePreviousSigningSecretExpiresAt }] : [], useBboMarketingApiKey ? [{ name: 'BBO_MARKETING_API_KEY', secretRef: 'bbo-marketing-api-key' }] : [], useMlsGridAccessToken ? [{ name: 'MLS_GRID_ACCESS_TOKEN', secretRef: 'mls-grid-access-token' }] : [], useOpenAiApiKey ? [{ name: 'OPENAI_API_KEY', secretRef: 'openai-api-key' }] : [], useHomixPortalIntegration ? [{ name: 'HOMIX_PORTAL_INTEGRATION_SECRET', secretRef: 'homix-portal-signing' }, { name: 'HOMIX_PORTAL_COMPANIES_JSON', value: homixPortalCompaniesJson }] : [])
+], campaignEnv, !homixCampaign && useResendSecrets ? [{ name: 'RESEND_API_KEY', secretRef: 'resend-api-key' }, { name: 'RESEND_WEBHOOK_SECRET', secretRef: 'resend-webhook-secret' }] : [], !homixCampaign && usePreviousResendWebhookSecret ? [{ name: 'RESEND_WEBHOOK_PREVIOUS_SECRET', secretRef: 'resend-webhook-previous-secret' }, { name: 'RESEND_WEBHOOK_PREVIOUS_SECRET_EXPIRES_AT', value: resendWebhookPreviousSecretExpiresAt }] : [], usePreviousUnsubscribeSigningSecret ? [{ name: 'UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET', secretRef: 'unsubscribe-previous-signing-secret' }, { name: 'UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET_EXPIRES_AT', value: unsubscribePreviousSigningSecretExpiresAt }] : [], useBboMarketingApiKey ? [{ name: 'BBO_MARKETING_API_KEY', secretRef: 'bbo-marketing-api-key' }] : [], useMlsGridAccessToken ? [{ name: 'MLS_GRID_ACCESS_TOKEN', secretRef: 'mls-grid-access-token' }] : [], useOpenAiApiKey ? [{ name: 'OPENAI_API_KEY', secretRef: 'openai-api-key' }] : [], useHomixPortalIntegration ? [{ name: 'HOMIX_PORTAL_INTEGRATION_SECRET', secretRef: 'homix-portal-signing' }, { name: 'HOMIX_PORTAL_COMPANIES_JSON', value: homixPortalCompaniesJson }] : [])
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
   name: acrName
@@ -302,8 +327,8 @@ resource unsubscribePreviousSigningSecretResource 'Microsoft.KeyVault/vaults/sec
 resource bboMarketingApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (useBboMarketingApiKey && !empty(bboMarketingApiKey)) { parent: vault, name: 'bbo-marketing-api-key', properties: { value: bboMarketingApiKey } }
 resource mlsGridAccessTokenSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (useMlsGridAccessToken && !empty(mlsGridAccessToken)) { parent: vault, name: 'mls-grid-access-token', properties: { value: mlsGridAccessToken } }
 resource openAiApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (useOpenAiApiKey && !empty(openAiApiKey)) { parent: vault, name: 'openai-api-key', properties: { value: openAiApiKey } }
-resource resendApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(resendApiKey)) { parent: vault, name: 'resend-api-key', properties: { value: resendApiKey } }
-resource resendWebhookSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(resendWebhookSecret)) { parent: vault, name: 'resend-webhook-secret', properties: { value: resendWebhookSecret } }
+resource resendApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!homixCampaign && !empty(resendApiKey)) { parent: vault, name: 'resend-api-key', properties: { value: resendApiKey } }
+resource resendWebhookSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!homixCampaign && !empty(resendWebhookSecret)) { parent: vault, name: 'resend-webhook-secret', properties: { value: resendWebhookSecret } }
 resource entraClientSecretResource 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(entraClientSecret)) { parent: vault, name: 'entra-client-secret', properties: { value: entraClientSecret } }
 
 resource vaultDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
