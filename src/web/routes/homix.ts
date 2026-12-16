@@ -12,6 +12,8 @@ import {
   latestSuccessfulTest,
 } from "../../modules/campaigns/cutover.js";
 import { config } from "../../config/index.js";
+import { compileAudienceWhere } from "../../modules/audiences/domain.js";
+import { audienceFilterSchema } from "../../shared/schemas.js";
 import { normalizeEmail } from "../../shared/normalize.js";
 import { DomainError } from "../../shared/errors.js";
 import { actorFromRequest } from "../middleware/actor.js";
@@ -145,11 +147,65 @@ async function owned(id: string, claims: PortalClaims) {
   return campaign;
 }
 type CampaignRecord = Awaited<ReturnType<typeof owned>>;
-function dto(c: CampaignRecord) {
+async function sendingOnHold() {
+  const [paused, guard] = await Promise.all([
+    prisma.systemSetting.findUnique({ where: { key: "GLOBAL_SEND_PAUSED" } }),
+    prisma.systemSetting.findUnique({ where: { key: "RECOVERY_GUARD" } }),
+  ]);
+  const value = guard?.value;
+  return (
+    paused?.value === true ||
+    !!(
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      "required" in value &&
+      value.required === true
+    )
+  );
+}
+
+async function checkoutReady(c: CampaignRecord, hold?: boolean) {
+  if (!campaignCheckoutAllowed(c) || c.sendBatches.length || (hold ?? (await sendingOnHold())))
+    return false;
+  // A paid, paused campaign resumes its frozen recipients, never the draft audience.
+  if (c.status === "PAUSED") return true;
+  if (!c.listingId || !c.savedAudience?.lastEstimatedCount) return false;
+  const parsed = audienceFilterSchema.safeParse(c.audienceFilter);
+  // An empty include list must never expand to the entire contacts table.
+  if (!parsed.success || !parsed.data.includeContactIds?.length) return false;
+  const filter = parsed.data;
+  const contacts = await prisma.contact.findMany({
+    where: {
+      ...compileAudienceWhere(filter),
+      ...(filter.excludePreviouslySentListing
+        ? {
+            campaignRecipients: {
+              none: {
+                sendState: "ACCEPTED",
+                campaign: { listingId: c.listingId, id: { not: c.id } },
+              },
+            },
+          }
+        : {}),
+    },
+    select: { emailNormalized: true },
+  });
+  if (!contacts.length) return false;
+  const suppressed = await prisma.suppression.count({
+    where: {
+      isActive: true,
+      emailNormalized: { in: contacts.map((contact) => contact.emailNormalized) },
+    },
+  });
+  return suppressed < contacts.length;
+}
+
+async function dto(c: CampaignRecord, hold?: boolean) {
   return {
     id: c.id,
     deliveryMode: config.deliveryMode,
-    checkoutAllowed: campaignCheckoutAllowed(c) && !c.sendBatches.length,
+    checkoutAllowed: await checkoutReady(c, hold),
     name: c.name,
     status: c.status,
     version: c.version,
@@ -336,15 +392,17 @@ homixRouter.get("/campaigns", async (req, res) => {
     skip: page * 25,
     include: campaignInclude(),
   });
-  res.json({ campaigns: campaigns.map(dto), page, hasMore: campaigns.length === 25 });
+  const hold = await sendingOnHold();
+  res.json({
+    campaigns: await Promise.all(campaigns.map((c) => dto(c, hold))),
+    page,
+    hasMore: campaigns.length === 25,
+  });
 });
-homixRouter.get("/campaigns/:id", async (req, res) => {
-  res.json({ campaign: dto(await owned(String(req.params.id), res.locals.portal)) });
-});
-homixRouter.get("/campaigns/:id/stats", async (req, res) => {
+homixRouter.get(["/campaigns/:id", "/campaigns/:id/stats"], async (req, res) => {
   const c = await owned(String(req.params.id), res.locals.portal);
-  const paused = await prisma.systemSetting.findUnique({ where: { key: "GLOBAL_SEND_PAUSED" } });
-  res.json({ campaign: dto(c), globalPause: paused?.value ?? false });
+  const globalPause = await sendingOnHold();
+  res.json({ campaign: await dto(c, globalPause), globalPause });
 });
 homixRouter.post("/campaigns", async (req, res) => {
   const input = z
@@ -368,14 +426,14 @@ homixRouter.post("/campaigns", async (req, res) => {
         "Request key was used for another listing.",
         409
       );
-    res.json({ campaign: dto(prior) });
+    res.json({ campaign: await dto(prior) });
     return;
   }
   const imported = await importOneKeyListing(input.sourceKey, undefined, actorFromRequest(req));
   const result = await quickStartCampaign(imported.listing.id, actorFromRequest(req), context);
   res
     .status(result.created ? 201 : 200)
-    .json({ campaign: dto(await owned(result.campaign.id, claims)) });
+    .json({ campaign: await dto(await owned(result.campaign.id, claims)) });
 });
 homixRouter.patch("/campaigns/:id", async (req, res) => {
   const c = await owned(String(req.params.id), res.locals.portal);
@@ -407,7 +465,7 @@ homixRouter.patch("/campaigns/:id", async (req, res) => {
     version,
     actorFromRequest(req)
   );
-  res.json({ campaign: dto(await owned(c.id, res.locals.portal)) });
+  res.json({ campaign: await dto(await owned(c.id, res.locals.portal)) });
 });
 homixRouter.post("/campaigns/:id/nearby", costlyLimit, async (req, res) => {
   const c = await owned(String(req.params.id), res.locals.portal);
@@ -423,7 +481,7 @@ homixRouter.post("/campaigns/:id/nearby", costlyLimit, async (req, res) => {
     .parse(req.body);
   const result = await configureCampaignOneKeyRecipients(c.id, input, actorFromRequest(req));
   res.json({
-    campaign: dto(await owned(c.id, res.locals.portal)),
+    campaign: await dto(await owned(c.id, res.locals.portal)),
     summary: result.summary,
     zipScope: result.selection.zipScope,
   });
@@ -472,7 +530,7 @@ homixRouter.post("/campaigns/:id/test", costlyLimit, async (req, res) => {
     input.clientRequestId,
     actorFromRequest(req)
   );
-  res.json({ campaign: dto(await owned(c.id, res.locals.portal)) });
+  res.json({ campaign: await dto(await owned(c.id, res.locals.portal)) });
 });
 homixRouter.post("/campaigns/:id/publish", async (req, res) => {
   const c = await owned(String(req.params.id), res.locals.portal),
@@ -494,13 +552,13 @@ homixRouter.post("/campaigns/:id/publish", async (req, res) => {
     scheduledAt,
     input.clientRequestId
   );
-  res.status(202).json({ campaign: dto(await owned(c.id, res.locals.portal)) });
+  res.status(202).json({ campaign: await dto(await owned(c.id, res.locals.portal)) });
 });
 for (const action of ["pause", "resume", "cancel"] as const)
   homixRouter.post(`/campaigns/:id/${action}`, async (req, res) => {
     const c = await owned(String(req.params.id), res.locals.portal);
     await transitionCampaign(c.id, action, actorFromRequest(req));
-    res.json({ campaign: dto(await owned(c.id, res.locals.portal)) });
+    res.json({ campaign: await dto(await owned(c.id, res.locals.portal)) });
   });
 homixRouter.post("/campaigns/:id/ai", costlyLimit, async (req, res) => {
   const c = await owned(String(req.params.id), res.locals.portal);
@@ -531,5 +589,5 @@ homixRouter.post("/campaigns/:id/ai-apply", async (req, res) => {
     actorFromRequest(req),
     input.version
   );
-  res.json({ campaign: dto(await owned(c.id, res.locals.portal)) });
+  res.json({ campaign: await dto(await owned(c.id, res.locals.portal)) });
 });

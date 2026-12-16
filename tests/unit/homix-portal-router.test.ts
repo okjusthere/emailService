@@ -16,6 +16,8 @@ const fake = vi.hoisted(() => ({
   publish: vi.fn(),
   transition: vi.fn(),
   systemSetting: vi.fn(),
+  contacts: vi.fn(),
+  suppressed: vi.fn(),
 }));
 vi.mock("../../src/db/prisma.js", () => {
   const tx = {
@@ -29,6 +31,8 @@ vi.mock("../../src/db/prisma.js", () => {
       $transaction: (fn: (value: unknown) => unknown) => fn(tx),
       campaign: { findFirst: fake.findFirst, findMany: fake.findMany },
       systemSetting: { findUnique: fake.systemSetting },
+      contact: { findMany: fake.contacts },
+      suppression: { count: fake.suppressed },
     },
   };
 });
@@ -220,6 +224,100 @@ describe("Portal receiver ownership boundary", () => {
       .set("Authorization", `Bearer ${token("GET", path, undefined)}`)
       .expect(404);
     expect(fake.systemSetting).not.toHaveBeenCalled();
+  });
+  describe("live checkout readiness", () => {
+    const draft = {
+      id,
+      status: "DRAFT",
+      version: 1,
+      lastTestedVersion: 1,
+      lastSuccessfulTestAt: new Date(),
+      testSends: [{ campaignVersion: 1 }],
+      sendBatches: [],
+      listingId: randomUUID(),
+      senderProfile: {
+        isActive: true,
+        verificationStatus: "VERIFIED",
+        fromEmail: "listings@example.com",
+      },
+      savedAudience: { lastEstimatedCount: 2 },
+      audienceFilter: { includeContactIds: [id], excludePreviouslySentListing: true },
+    };
+    beforeEach(() => {
+      mutableConfig.deliveryMode = "live";
+      fake.findFirst.mockResolvedValue(draft);
+      fake.contacts.mockResolvedValue([{ emailNormalized: "test@example.org" }]);
+      fake.suppressed.mockResolvedValue(0);
+    });
+    async function check(allowed: boolean, hold = false) {
+      for (const path of [`/campaigns/${id}`, `/campaigns/${id}/stats`]) {
+        const response = await request(app)
+          .get(prefix + path)
+          .set("Authorization", `Bearer ${token("GET", path, undefined)}`)
+          .expect(200);
+        expect(response.body).toMatchObject({
+          globalPause: hold,
+          campaign: { checkoutAllowed: allowed },
+        });
+      }
+    }
+    it("requires at least one still-eligible recipient", async () => {
+      await check(true);
+      expect(fake.contacts).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            campaignRecipients: {
+              none: {
+                sendState: "ACCEPTED",
+                campaign: { listingId: draft.listingId, id: { not: id } },
+              },
+            },
+          }),
+        })
+      );
+      fake.suppressed.mockResolvedValue(1);
+      await check(false);
+      fake.contacts.mockResolvedValue([]);
+      await check(false);
+    });
+    it("never broadens an empty draft audience", async () => {
+      fake.findFirst.mockResolvedValue({ ...draft, audienceFilter: { includeContactIds: [] } });
+      await check(false);
+      fake.findFirst.mockResolvedValue({ ...draft, savedAudience: { lastEstimatedCount: 0 } });
+      await check(false);
+      expect(fake.contacts).not.toHaveBeenCalled();
+    });
+    it.each(["GLOBAL_SEND_PAUSED", "RECOVERY_GUARD"])("blocks checkout on %s", async (key) => {
+      fake.systemSetting.mockImplementation(({ where }) =>
+        where.key === key
+          ? { value: key === "GLOBAL_SEND_PAUSED" ? true : { required: true } }
+          : null
+      );
+      await check(false, true);
+      expect(fake.contacts).not.toHaveBeenCalled();
+    });
+    it("does not re-evaluate the audience when resuming a paid campaign", async () => {
+      fake.findFirst.mockResolvedValue({ ...draft, status: "PAUSED", savedAudience: null });
+      await check(true);
+      expect(fake.contacts).not.toHaveBeenCalled();
+    });
+    it("keeps the test and list responses consistent with the checkout endpoint", async () => {
+      fake.findMany.mockResolvedValue([draft]);
+      fake.suppressed.mockResolvedValue(1);
+      const path = `/campaigns/${id}/test`;
+      const body = { version: 1, clientRequestId: "self-test-request" };
+      const tested = await request(app)
+        .post(prefix + path)
+        .set("Authorization", `Bearer ${token("POST", path, body)}`)
+        .send(body)
+        .expect(200);
+      expect(tested.body.campaign.checkoutAllowed).toBe(false);
+      const list = await request(app)
+        .get(prefix + "/campaigns")
+        .set("Authorization", `Bearer ${token("GET", "/campaigns", undefined)}`)
+        .expect(200);
+      expect(list.body.campaigns[0].checkoutAllowed).toBe(false);
+    });
   });
   it("returns null reporting for an older campaign without claiming engagement is zero", async () => {
     fake.findFirst.mockResolvedValue({
