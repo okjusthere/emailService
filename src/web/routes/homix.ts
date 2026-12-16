@@ -5,6 +5,12 @@ import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import { writeAudit } from "../../modules/audit/service.js";
 import { prisma } from "../../db/prisma.js";
+import {
+  acsEnabled,
+  campaignCheckoutAllowed,
+  campaignSenderEmail,
+  latestSuccessfulTest,
+} from "../../modules/campaigns/cutover.js";
 import { config } from "../../config/index.js";
 import { normalizeEmail } from "../../shared/normalize.js";
 import { DomainError } from "../../shared/errors.js";
@@ -44,7 +50,14 @@ const companySchema = z.record(
 );
 const versionSchema = z.number().int().positive();
 const keySchema = z.string().regex(/^[A-Za-z0-9_-]{16,80}$/);
-const campaignInclude = { listing: true, senderProfile: true, savedAudience: true } as const;
+const campaignInclude = () =>
+  ({
+    listing: true,
+    senderProfile: true,
+    savedAudience: true,
+    testSends: latestSuccessfulTest(),
+    sendBatches: { where: { status: "MANUAL_REVIEW" }, select: { id: true }, take: 1 },
+  }) as const;
 
 homixRouter.use(async (req, res, next) => {
   try {
@@ -126,7 +139,7 @@ function scope(claims: PortalClaims) {
 async function owned(id: string, claims: PortalClaims) {
   const campaign = await prisma.campaign.findFirst({
     where: { id: z.uuid().parse(id), ...scope(claims) },
-    include: campaignInclude,
+    include: campaignInclude(),
   });
   if (!campaign) throw new DomainError("CAMPAIGN_NOT_FOUND", "Campaign not found.", 404);
   return campaign;
@@ -135,6 +148,8 @@ type CampaignRecord = Awaited<ReturnType<typeof owned>>;
 function dto(c: CampaignRecord) {
   return {
     id: c.id,
+    deliveryMode: config.deliveryMode,
+    checkoutAllowed: campaignCheckoutAllowed(c) && !c.sendBatches.length,
     name: c.name,
     status: c.status,
     version: c.version,
@@ -152,9 +167,9 @@ function dto(c: CampaignRecord) {
     marketingIdentity: campaignPortalIdentity(c),
     sender: {
       name: campaignPortalIdentity(c)?.companyName ?? c.senderProfile.fromName,
-      email: c.senderProfile.fromEmail,
+      email: campaignSenderEmail(c),
       dailyLimit: c.senderProfile.dailyLimit,
-      batchSize: c.senderProfile.batchSize,
+      batchSize: config.emailProvider === "acs" ? 1 : c.senderProfile.batchSize,
       minBatchIntervalSeconds: c.senderProfile.minBatchIntervalSeconds,
       timezone: c.senderProfile.timezone,
       sendWindowStart: c.senderProfile.sendWindowStart,
@@ -236,9 +251,10 @@ homixRouter.get("/status", (_req, res) => {
     brand: context.marketingIdentity,
     deliveryMode: config.deliveryMode,
     selfTestAllowed:
-      config.deliveryMode === "live" ||
-      (config.deliveryMode === "sandbox" &&
-        config.testAllowlist.includes(normalizeEmail(claims.email))),
+      acsEnabled() &&
+      (config.deliveryMode === "live" ||
+        (config.deliveryMode === "sandbox" &&
+          config.testAllowlist.includes(normalizeEmail(claims.email)))),
   });
 });
 homixRouter.get("/listings", async (req, res) => {
@@ -318,7 +334,7 @@ homixRouter.get("/campaigns", async (req, res) => {
     orderBy: { updatedAt: "desc" },
     take: 25,
     skip: page * 25,
-    include: campaignInclude,
+    include: campaignInclude(),
   });
   res.json({ campaigns: campaigns.map(dto), page, hasMore: campaigns.length === 25 });
 });
@@ -343,7 +359,7 @@ homixRouter.post("/campaigns", async (req, res) => {
       portalOwnerAgentId: claims.brand.agentId,
       portalRequestKey: input.clientRequestId,
     },
-    include: campaignInclude,
+    include: campaignInclude(),
   });
   if (prior) {
     if (prior.listing?.sourceKey !== input.sourceKey)

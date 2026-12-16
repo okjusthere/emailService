@@ -78,7 +78,13 @@ const envSchema = z
       .default("development-unsubscribe-secret-change-me"),
     UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET: z.string().default(""),
     UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET_EXPIRES_AT: z.string().default(""),
-    EMAIL_PROVIDER: z.enum(["resend", "fake"]).default("resend"),
+    EMAIL_PROVIDER: z.enum(["resend", "fake", "acs"]).default("resend"),
+    ACS_ENDPOINT: z.string().default(""),
+    ACS_RESOURCE_ID: z.string().default(""),
+    ACS_SENDER: z.string().default(""),
+    ACS_QUEUE_URL: z.string().default(""),
+    ACS_CUTOVER_AT: z.string().default(""),
+    AZURE_CLIENT_ID: z.string().default(""),
     EMAIL_DELIVERY_MODE: z.enum(["disabled", "sandbox", "live"]).default("disabled"),
     EMAIL_TEST_ALLOWLIST: csvString,
     STORAGE_PROVIDER: z.enum(["local", "azure"]).default("local"),
@@ -174,6 +180,39 @@ const envSchema = z
         path: ["RESEND_API_KEY"],
         message: "Worker delivery requires a Resend key",
       });
+    }
+    if (env.EMAIL_PROVIDER === "acs") {
+      const resource =
+        /^\/subscriptions\/[a-f0-9-]{36}\/resourceGroups\/[a-z0-9._-]+\/providers\/Microsoft\.Communication\/communicationServices\/([a-z0-9-]+)$/i.exec(
+          env.ACS_RESOURCE_ID
+        );
+      const checks = {
+        BASE_URL: env.BASE_URL.replace(/\/$/, "") === "https://marketing.homixny.com",
+        ACS_RESOURCE_ID: !!resource,
+        ACS_ENDPOINT:
+          !!resource &&
+          env.ACS_ENDPOINT ===
+            "https://" + resource[1]!.toLowerCase() + ".unitedstates.communication.azure.com",
+        ACS_SENDER: /^(donotreply|listings)@campaign\.homixny\.com$/.test(env.ACS_SENDER),
+        ACS_QUEUE_URL:
+          /^https:\/\/[a-z0-9]{3,24}\.queue\.core\.windows\.net\/homix-campaign-acs-events$/.test(
+            env.ACS_QUEUE_URL
+          ),
+        ACS_CUTOVER_AT: z.iso.datetime().safeParse(env.ACS_CUTOVER_AT).success,
+        AZURE_CLIENT_ID:
+          env.NODE_ENV !== "production" || z.uuid().safeParse(env.AZURE_CLIENT_ID).success,
+        EMAIL_DELIVERY_MODE:
+          env.EMAIL_DELIVERY_MODE === "disabled" ||
+          (env.NODE_ENV === "production" && env.EMAIL_DELIVERY_MODE === "live"),
+      };
+      for (const [key, valid] of Object.entries(checks)) {
+        if (!valid)
+          ctx.addIssue({
+            code: "custom",
+            path: [key],
+            message: "Invalid Homix ACS campaign configuration",
+          });
+      }
     }
     if (env.STORAGE_PROVIDER === "azure" && !env.AZURE_STORAGE_ACCOUNT_URL) {
       ctx.addIssue({
@@ -279,6 +318,12 @@ export function parseEnv(input: NodeJS.ProcessEnv) {
     unsubscribePreviousSigningSecret: parsed.data.UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET,
     unsubscribePreviousSigningSecretExpiresAt:
       parsed.data.UNSUBSCRIBE_PREVIOUS_SIGNING_SECRET_EXPIRES_AT,
+    acsEndpoint: parsed.data.ACS_ENDPOINT,
+    acsResourceId: parsed.data.ACS_RESOURCE_ID,
+    acsSender: parsed.data.ACS_SENDER,
+    acsQueueUrl: parsed.data.ACS_QUEUE_URL,
+    acsCutoverAt: parsed.data.ACS_CUTOVER_AT,
+    azureClientId: parsed.data.AZURE_CLIENT_ID,
     emailProvider: parsed.data.EMAIL_PROVIDER,
     deliveryMode: parsed.data.EMAIL_DELIVERY_MODE,
     testAllowlist: parsed.data.EMAIL_TEST_ALLOWLIST,

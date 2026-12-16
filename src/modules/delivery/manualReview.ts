@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { config } from "../../config/index.js";
 import { prisma } from "../../db/prisma.js";
 import { inTransaction } from "../../db/transactions.js";
 import { DomainError } from "../../shared/errors.js";
@@ -61,10 +62,28 @@ export async function resolveManualReview(
         "This batch is no longer awaiting manual review.",
         409
       );
+    if (
+      input.action === "SAFE_RETRY" &&
+      (config.emailProvider === "acs" || batch.idempotencyKey.startsWith("acs/"))
+    )
+      throw new DomainError(
+        "UNSAFE_PROVIDER_RETRY",
+        "Reconcile this submission before resolving it. Automatic replay is unavailable.",
+        409
+      );
     if (input.action === "ATTACH_PROVIDER_ID" && (!input.providerEmailId || !input.recipientId))
       throw new DomainError(
         "PROVIDER_ID_TARGET_REQUIRED",
         "Attaching a provider ID requires a recipient and provider email ID."
+      );
+    if (
+      input.action === "ATTACH_PROVIDER_ID" &&
+      batch.idempotencyKey.startsWith("acs/") !== input.providerEmailId!.startsWith("acs:")
+    )
+      throw new DomainError(
+        "PROVIDER_ID_MISMATCH",
+        "This identifier belongs to another email provider.",
+        409
       );
     if (input.recipientId && !batch.recipients.some((item) => item.id === input.recipientId))
       throw new DomainError(

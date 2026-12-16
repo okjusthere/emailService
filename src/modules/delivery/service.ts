@@ -12,7 +12,14 @@ import { sanitizeErrorMessage } from "../../shared/normalize.js";
 import { logger } from "../../shared/logger.js";
 import { recomputeCampaignStats } from "../analytics/service.js";
 import { effectiveDailyLimit, isInsideSendWindow, localDate, nextSendWindow } from "./quota.js";
-import { canRetry, classifyProviderFailure, retryDelayMs } from "./retry.js";
+import { acsEnabled, matchesProvider, uncertainOperationId } from "../campaigns/cutover.js";
+import { canRetry, maySubmitBatch, submissionFailure, retryDelayMs } from "./retry.js";
+import {
+  ACS_INTERVAL_SECONDS,
+  claimAcsSlot,
+  applyAcsCooldown,
+  isAcsServiceRejection,
+} from "./acsQuota.js";
 import { observeDomainTracking } from "../tracking/service.js";
 import { parseTrackingSnapshot, unknownTrackingSnapshot } from "../tracking/domain.js";
 
@@ -117,7 +124,6 @@ async function scheduleDispatch(
 
 async function finishBatch(input: {
   batchId: string;
-  campaignId: string;
   senderProfileId: string;
   localDate: Date;
   items: Array<{
@@ -202,7 +208,6 @@ async function finishBatch(input: {
       },
     });
   });
-  await recomputeCampaignStats(input.campaignId);
 }
 
 async function executeBatch(
@@ -223,6 +228,11 @@ async function executeBatch(
   if (deliverable.length !== recipients.length) {
     const blocked = recipients.filter((item) => reasonByEmail.has(item.emailNormalized));
     await prisma.$transaction(async (tx) => {
+      // More than one worker may observe a retry before either starts submitting.
+      const rows = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT status FROM send_batches WHERE id = ${batchId}::uuid FOR UPDATE
+      `;
+      if (rows[0]?.status !== "PREPARING") return;
       for (const recipient of blocked) {
         await tx.campaignRecipient.update({
           where: { id: recipient.id },
@@ -284,12 +294,18 @@ async function executeBatch(
   // A retried legacy batch may already exist at the provider. Never assign it
   // today's settings or replace the snapshot associated with its idempotency key.
   const tracking =
-    parseTrackingSnapshot(existingBatch.trackingSnapshot) ??
-    (existingBatch.attemptCount > 0
-      ? unknownTrackingSnapshot(campaign.senderProfile.provider, sendingDomain)
-      : await observeDomainTracking(campaign.senderProfile.provider, sendingDomain));
+    config.emailProvider === "acs"
+      ? unknownTrackingSnapshot("acs", sendingDomain)
+      : (parseTrackingSnapshot(existingBatch.trackingSnapshot) ??
+        (existingBatch.attemptCount > 0
+          ? unknownTrackingSnapshot(campaign.senderProfile.provider, sendingDomain)
+          : await observeDomainTracking(campaign.senderProfile.provider, sendingDomain)));
   let trackingCoverageUncertain = existingBatch.trackingCoverageUncertain;
-  if (existingBatch.attemptCount > 0 && !trackingCoverageUncertain) {
+  if (
+    config.emailProvider !== "acs" &&
+    existingBatch.attemptCount > 0 &&
+    !trackingCoverageUncertain
+  ) {
     // A rejected request may only be accepted on this retry, using today's domain
     // configuration. Keep the original snapshot as history, but never claim its
     // coverage still applies when the configuration boundary is uncertain.
@@ -317,7 +333,11 @@ async function executeBatch(
       SELECT id FROM send_batches WHERE id = ${batchId}::uuid FOR UPDATE
     `;
     const batch = await tx.sendBatch.findUniqueOrThrow({ where: { id: batchId } });
-    if (batch.status !== "PREPARING") return null;
+    if (batch.status !== "PREPARING" || !maySubmitBatch(batch)) return null;
+    if (config.emailProvider === "acs") {
+      const deferred = await claimAcsSlot(tx);
+      if (deferred) return { deferred };
+    }
     const attemptNumber = batch.attemptCount + 1;
     const attempt = await tx.sendAttempt.create({
       data: {
@@ -341,12 +361,75 @@ async function executeBatch(
     return { batch, attempt, attemptNumber };
   });
   if (!preparedAttempt) return;
+  if (preparedAttempt.deferred) {
+    await scheduleDispatch(
+      campaign.id,
+      preparedAttempt.deferred,
+      `acs-slot-${batchId}-${preparedAttempt.deferred.getTime()}`,
+      batchId
+    );
+    return "deferred" as const;
+  }
   const { batch, attempt, attemptNumber } = preparedAttempt;
   try {
     const messages = await messagesForBatch(campaign, recipients);
     const result = await getEmailProvider().sendBatch(messages, {
       idempotencyKey: batch.idempotencyKey,
     });
+    if (
+      config.emailProvider === "acs" &&
+      (result.items.length !== 1 ||
+        !result.items[0] ||
+        (result.items[0].accepted && !result.items[0].providerEmailId?.startsWith("acs:")))
+    )
+      throw new Error("Missing Azure submission result");
+    const first = result.items[0];
+    if (
+      config.emailProvider === "acs" &&
+      first &&
+      !first.accepted &&
+      isAcsServiceRejection(first.code)
+    ) {
+      // A rejected submission is a service outage, not evidence against this address.
+      await prisma.$transaction(async (tx) => {
+        await tx.campaign.updateMany({
+          where: { id: campaign.id, status: { in: ["QUEUED", "SCHEDULED", "SENDING"] } },
+          data: { status: "PAUSED" },
+        });
+        await tx.sendAttempt.update({
+          where: { id: attempt.id },
+          data: { outcome: "PERMANENT_FAILED", completedAt: new Date(), errorCode: first.code },
+        });
+        await tx.sendBatch.update({
+          where: { id: batchId },
+          data: { status: "PERMANENT_FAILED", completedAt: new Date(), lastErrorCode: first.code },
+        });
+        await tx.campaignRecipient.updateMany({
+          where: { sendBatchId: batchId, sendState: "SENDING" },
+          data: {
+            sendState: "PENDING",
+            sendBatchId: null,
+            claimToken: null,
+            claimedAt: null,
+            claimExpiresAt: null,
+            attemptCount: 0,
+            nextAttemptAt: null,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+          },
+        });
+        await tx.senderDailyUsage.update({
+          where: {
+            senderProfileId_localDate: {
+              senderProfileId: campaign.senderProfileId,
+              localDate: usageDate,
+            },
+          },
+          data: { reservedCount: { decrement: 1 }, releasedCount: { increment: 1 } },
+        });
+      });
+      return;
+    }
     const items = recipients.map((recipient, index) => ({
       id: recipient.id,
       ...(result.items[index] ?? {
@@ -376,7 +459,6 @@ async function executeBatch(
     });
     await finishBatch({
       batchId,
-      campaignId: campaign.id,
       senderProfileId: campaign.senderProfileId,
       localDate: usageDate,
       items,
@@ -395,24 +477,27 @@ async function executeBatch(
       "Provider batch result committed"
     );
   } catch (error) {
-    const failure = classifyProviderFailure({
-      status:
-        typeof error === "object" && error && "status" in error ? Number(error.status) : undefined,
-      code: typeof error === "object" && error && "code" in error ? String(error.code) : undefined,
-      timedOutAfterSubmit:
-        typeof error === "object" && error && "timedOutAfterSubmit" in error
-          ? Boolean(error.timedOutAfterSubmit)
-          : false,
-    });
-    const message = sanitizeErrorMessage(error);
+    const { failure, code } = submissionFailure(error);
+    const operationId = uncertainOperationId(error);
+    const message = config.emailProvider === "acs" ? code : sanitizeErrorMessage(error);
+    const cooldown = code === "ACS_RATE_LIMIT" ? await applyAcsCooldown(error) : null;
+    const next = new Date(
+      Math.max(cooldown?.getTime() ?? 0, Date.now() + retryDelayMs(attemptNumber))
+    );
     const retryable =
-      failure === "temporary" && canRetry(attemptNumber, 4, batch.idempotencyExpiresAt);
+      failure === "temporary" && canRetry(attemptNumber, 4, batch.idempotencyExpiresAt, next);
     const status = retryable
       ? "TEMPORARY_FAILED"
       : failure === "uncertain"
         ? "MANUAL_REVIEW"
         : "PERMANENT_FAILED";
-    await prisma.$transaction(async (tx) => {
+    const retryAt = retryable ? next : null;
+    const recorded = await prisma.$transaction(async (tx) => {
+      // A failed commit acknowledgement can arrive after acceptance was durably recorded.
+      const rows = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT status FROM send_batches WHERE id = ${batchId}::uuid FOR UPDATE
+      `;
+      if (rows[0]?.status !== "SUBMITTING") return false;
       await tx.sendAttempt.update({
         where: { id: attempt.id },
         data: {
@@ -423,7 +508,8 @@ async function executeBatch(
                 ? "TEMPORARY_FAILED"
                 : "PERMANENT_FAILED",
           completedAt: new Date(),
-          errorCode: failure,
+          providerRequestId: operationId,
+          errorCode: code,
           errorMessage: message,
         },
       });
@@ -431,20 +517,22 @@ async function executeBatch(
         where: { id: batchId },
         data: {
           status,
-          lastErrorCode: failure,
+          lastErrorCode: code,
           lastErrorMessage: message,
-          nextAttemptAt: retryable ? new Date(Date.now() + retryDelayMs(attemptNumber)) : null,
+          nextAttemptAt: retryAt,
         },
       });
       await tx.campaignRecipient.updateMany({
         where: { sendBatchId: batchId },
         data: {
+          // Correlate late Event Grid reports without assuming the operation was accepted.
+          resendEmailId: operationId,
           sendState: retryable
             ? "TEMPORARY_FAILED"
             : status === "MANUAL_REVIEW"
               ? "MANUAL_REVIEW"
               : "PERMANENT_FAILED",
-          lastErrorCode: failure,
+          lastErrorCode: code,
           lastErrorMessage: message,
           attemptCount: { increment: 1 },
         },
@@ -463,14 +551,17 @@ async function executeBatch(
           },
         });
       }
+      return true;
     });
-    if (retryable)
-      await scheduleDispatch(
-        campaign.id,
-        new Date(Date.now() + retryDelayMs(attemptNumber)),
-        `retry-${batchId}-${attemptNumber}`,
-        batchId
-      );
+    if (!recorded) return;
+    if (status === "MANUAL_REVIEW" && config.emailProvider === "acs") {
+      await prisma.campaign.updateMany({
+        where: { id: campaign.id, status: "SENDING" },
+        data: { status: "PAUSED" },
+      });
+    }
+    if (retryAt)
+      await scheduleDispatch(campaign.id, retryAt, `retry-${batchId}-${attemptNumber}`, batchId);
     logger.warn(
       {
         event: "batch_failed",
@@ -483,14 +574,21 @@ async function executeBatch(
       },
       "Provider batch failed"
     );
+    return;
   }
+  // Analytics errors must never convert an accepted submission to a retry.
+  await recomputeCampaignStats(campaign.id);
 }
 
 async function loadCampaign(id: string) {
   return prisma.campaign.findUnique({ where: { id }, include: { senderProfile: true } });
 }
 
-export async function executeReservedBatch(campaignId: string, batchId: string): Promise<void> {
+export async function executeReservedBatch(
+  campaignId: string,
+  batchId: string
+): Promise<void | "deferred"> {
+  if (!acsEnabled()) return;
   const prepared = await inTransaction(async (tx) => {
     await tx.$queryRaw<Array<{ id: string }>>`
       SELECT id FROM campaigns WHERE id = ${campaignId}::uuid FOR UPDATE
@@ -501,6 +599,7 @@ export async function executeReservedBatch(campaignId: string, batchId: string):
     });
     if (
       !campaign ||
+      !matchesProvider(campaign) ||
       ["PAUSED", "CANCELLED", "COMPLETED", "FAILED"].includes(campaign.status) ||
       !campaign.senderProfile.isActive ||
       campaign.senderProfile.verificationStatus !== "VERIFIED"
@@ -508,7 +607,7 @@ export async function executeReservedBatch(campaignId: string, batchId: string):
       return null;
 
     const current = await tx.sendBatch.findUnique({ where: { id: batchId } });
-    if (!current || current.campaignId !== campaignId) return null;
+    if (!current || current.campaignId !== campaignId || !maySubmitBatch(current)) return null;
     if (current.status === "TEMPORARY_FAILED") {
       const claimed = await tx.sendBatch.updateMany({
         where: { id: batchId, status: "TEMPORARY_FAILED" },
@@ -532,7 +631,7 @@ export async function executeReservedBatch(campaignId: string, batchId: string):
   });
   if (!prepared) return;
   const { campaign, batch } = prepared;
-  await executeBatch(
+  return executeBatch(
     campaign,
     batch.id,
     batch.recipients,
@@ -548,7 +647,12 @@ export async function dispatchCampaign(payload: DispatchPayload): Promise<void> 
     CampaignStatus.COMPLETED,
     CampaignStatus.FAILED,
   ];
-  if (!campaign || terminalStatuses.includes(campaign.status)) return;
+  if (!campaign || terminalStatuses.includes(campaign.status) || !matchesProvider(campaign)) return;
+  if (
+    config.emailProvider === "acs" &&
+    (!campaign.senderProfile.isActive || campaign.senderProfile.verificationStatus !== "VERIFIED")
+  )
+    return;
   if (config.deliveryMode === "disabled") {
     const retryAt = new Date(Date.now() + 5 * 60_000);
     // Keep a durable wake-up while delivery is disabled. The currently running
@@ -568,7 +672,12 @@ export async function dispatchCampaign(payload: DispatchPayload): Promise<void> 
     "required" in recoveryGuard.value &&
     recoveryGuard.value.required === true;
   if (globalPause?.value === true || recoveryRequired) {
-    await scheduleDispatch(campaign.id, new Date(Date.now() + 5 * 60_000), `paused-${Date.now()}`);
+    await scheduleDispatch(
+      campaign.id,
+      new Date(Date.now() + 5 * 60_000),
+      `paused-${payload.sendBatchId ?? "next"}-${Date.now()}`,
+      payload.sendBatchId
+    );
     return;
   }
   if (
@@ -587,7 +696,12 @@ export async function dispatchCampaign(payload: DispatchPayload): Promise<void> 
       campaign.senderProfile.sendWindowEnd,
       campaign.senderProfile.allowedWeekdays
     );
-    await scheduleDispatch(campaign.id, nextWindow, `window-${nextWindow.toISOString()}`);
+    await scheduleDispatch(
+      campaign.id,
+      nextWindow,
+      `window-${payload.sendBatchId ?? "next"}-${nextWindow.toISOString()}`,
+      payload.sendBatchId
+    );
     return;
   }
   const senderSlot = await claimSenderDeliverySlot({
@@ -604,13 +718,16 @@ export async function dispatchCampaign(payload: DispatchPayload): Promise<void> 
     return;
   }
   if (payload.sendBatchId) {
-    await executeReservedBatch(campaign.id, payload.sendBatchId);
+    if ((await executeReservedBatch(campaign.id, payload.sendBatchId)) === "deferred") return;
+    if (config.emailProvider === "acs")
+      await scheduleDispatch(campaign.id, new Date(), `after-retry-${payload.sendBatchId}`);
     return;
   }
-  await prisma.campaign.update({
-    where: { id: campaign.id },
+  const active = await prisma.campaign.updateMany({
+    where: { id: campaign.id, status: { in: ["SCHEDULED", "QUEUED", "SENDING"] } },
     data: { status: "SENDING", startedAt: campaign.startedAt ?? new Date() },
   });
+  if (!active.count) return;
   await prisma.$executeRaw(Prisma.sql`
     UPDATE campaign_recipients cr
     SET send_state = 'SUPPRESSED'::"RecipientSendState",
@@ -651,17 +768,26 @@ export async function dispatchCampaign(payload: DispatchPayload): Promise<void> 
     localDate: usageDate,
     timezone: campaign.senderProfile.timezone,
     effectiveLimit: limit,
-    requested: Math.min(100, campaign.senderProfile.batchSize),
+    requested: config.emailProvider === "acs" ? 1 : Math.min(100, campaign.senderProfile.batchSize),
+    acsCutoverAt: config.emailProvider === "acs" ? new Date(config.acsCutoverAt) : undefined,
   });
   if (claimed) {
     const recipients = await prisma.campaignRecipient.findMany({
       where: { id: { in: claimed.recipients.map((item) => item.id) } },
       orderBy: { createdAt: "asc" },
     });
-    await executeBatch(campaign, claimed.batchId, recipients, usageDate);
+    if ((await executeBatch(campaign, claimed.batchId, recipients, usageDate)) === "deferred")
+      return;
     await scheduleDispatch(
       campaign.id,
-      new Date(Date.now() + campaign.senderProfile.minBatchIntervalSeconds * 1000),
+      new Date(
+        Date.now() +
+          Math.max(
+            campaign.senderProfile.minBatchIntervalSeconds,
+            config.emailProvider === "acs" ? ACS_INTERVAL_SECONDS : 0
+          ) *
+            1000
+      ),
       `next-${claimed.batchId}`
     );
   }
@@ -672,10 +798,11 @@ export async function dispatchCampaign(payload: DispatchPayload): Promise<void> 
     },
   });
   if (remaining === 0) {
-    await prisma.campaign.update({
-      where: { id: campaign.id },
+    const completed = await prisma.campaign.updateMany({
+      where: { id: campaign.id, status: "SENDING" },
       data: { status: "COMPLETED", completedAt: new Date() },
     });
+    if (!completed.count) return;
     await recomputeCampaignStats(campaign.id);
     logger.info(
       { event: "campaign_completed", campaignId: campaign.id },

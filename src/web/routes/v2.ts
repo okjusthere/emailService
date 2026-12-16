@@ -13,6 +13,7 @@ import { dashboardSummary, recomputeCampaignStats } from "../../modules/analytic
 import { estimateAudience } from "../../modules/audiences/service.js";
 import { processAndStoreAsset } from "../../modules/assets/service.js";
 import { writeAudit } from "../../modules/audit/service.js";
+import { campaignSenderEmail } from "../../modules/campaigns/cutover.js";
 import { campaignInputSchema, testSendSchema } from "../../modules/campaigns/schemas.js";
 import {
   createCampaign,
@@ -1163,13 +1164,25 @@ router.get("/sender-profiles", async (_req, res) => {
   const observations = new Map<string, ReturnType<typeof observeDomainTracking>>();
   const items = await Promise.all(
     senders.map(async (sender) => {
-      const domain = sender.fromEmailNormalized.split("@").at(-1)!;
-      const key = `${sender.provider}:${domain}`;
-      if (!observations.has(key))
-        observations.set(key, observeDomainTracking(sender.provider, domain));
+      const domain =
+        config.emailProvider === "acs"
+          ? "campaign.homixny.com"
+          : sender.fromEmailNormalized.split("@").at(-1)!;
+      const provider = config.emailProvider === "acs" ? "acs" : sender.provider;
+      const key = `${provider}:${domain}`;
+      if (!observations.has(key)) observations.set(key, observeDomainTracking(provider, domain));
       const tracking = await observations.get(key)!;
       return {
         ...sender,
+        ...(config.emailProvider === "acs"
+          ? {
+              fromEmail: config.acsSender,
+              fromEmailNormalized: config.acsSender,
+              domain,
+              provider,
+              batchSize: 1,
+            }
+          : {}),
         openTrackingEnabled: tracking.openTrackingEnabled,
         clickTrackingEnabled: tracking.clickTrackingEnabled,
         tracking: { ...tracking, managedBy: "provider-domain" },
@@ -1185,7 +1198,7 @@ function assertProviderManagedTracking(input: {
   if (input.openTrackingEnabled !== undefined || input.clickTrackingEnabled !== undefined)
     throw new DomainError(
       "TRACKING_MANAGED_BY_PROVIDER_DOMAIN",
-      "Configure tracking on the sending domain in Resend, then refresh its verified status.",
+      "Configure tracking on the sending domain with the mail provider, then refresh its verified status.",
       409
     );
 }
@@ -1224,13 +1237,23 @@ router.patch("/sender-profiles/:id", requireRole("ADMIN"), async (req, res) => {
 router.post("/sender-profiles/:id/tracking/refresh", requireRole("ADMIN"), async (req, res) => {
   const { id } = idParam.parse(req.params);
   const sender = await prisma.senderProfile.findUniqueOrThrow({ where: { id } });
-  const domain = sender.fromEmailNormalized.split("@").at(-1)!;
-  const tracking = await observeDomainTracking(sender.provider, domain, true);
+  const domain =
+    config.emailProvider === "acs"
+      ? "campaign.homixny.com"
+      : sender.fromEmailNormalized.split("@").at(-1)!;
+  const provider = config.emailProvider === "acs" ? "acs" : sender.provider;
+  const tracking = await observeDomainTracking(provider, domain, true);
   res.json({ tracking: { ...tracking, managedBy: "provider-domain" } });
 });
 router.post("/sender-profiles/:id/verify", requireRole("ADMIN"), async (req, res) => {
   const { id } = idParam.parse(req.params);
-  const input = z.object({ confirmation: z.literal("RESEND_DOMAIN_VERIFIED") }).parse(req.body);
+  const input = z
+    .object({
+      confirmation: z.literal(
+        config.emailProvider === "acs" ? "ACS_DOMAIN_VERIFIED" : "RESEND_DOMAIN_VERIFIED"
+      ),
+    })
+    .parse(req.body);
   void input;
   const sender = await inTransaction(async (tx) => {
     const updated = await tx.senderProfile.update({
@@ -1386,6 +1409,15 @@ router.get("/campaigns/:id", async (req, res) => {
     },
   });
   if (!item) throw new DomainError("CAMPAIGN_NOT_FOUND", "Campaign not found.", 404);
+  if (config.emailProvider === "acs" && campaignSenderEmail(item) === config.acsSender) {
+    Object.assign(item.senderProfile, {
+      fromEmail: config.acsSender,
+      fromEmailNormalized: config.acsSender,
+      domain: "campaign.homixny.com",
+      provider: "acs",
+      batchSize: 1,
+    });
+  }
   res.json(item);
 });
 router.patch("/campaigns/:id", requireRole("ADMIN", "MARKETER"), async (req, res) => {

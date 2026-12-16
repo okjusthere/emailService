@@ -3,7 +3,8 @@ import { type Prisma, type SuppressionReason } from "@prisma/client";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../../src/db/prisma.js";
 import { upsertSuppression } from "../../src/modules/suppressions/domain.js";
-import { processWebhookEvent } from "../../src/modules/webhooks/service.js";
+import { parseAcsEvent } from "../../src/modules/webhooks/acsEvents.js";
+import { processWebhookEvent, recordVerifiedEvent } from "../../src/modules/webhooks/service.js";
 import * as analytics from "../../src/modules/analytics/service.js";
 
 const createdCampaignIds: string[] = [];
@@ -279,5 +280,100 @@ describe("webhook engagement and bounce reductions", () => {
         where: { entityId: suppression.id, action: "suppression.cause_recorded" },
       })
     ).toBe(reasons.length);
+  });
+});
+
+describe("private ACS receipts", () => {
+  const eventIds: string[] = [];
+
+  async function report(messageId: string, recipient: string, status = "Delivered") {
+    const source = { acsResourceId: "/demo", acsSender: "mailer@example.com" };
+    const { webhookId, verified } = parseAcsEvent(
+      {
+        id: randomUUID(),
+        topic: source.acsResourceId,
+        eventTime: "2026-09-22T14:00:00Z",
+        eventType: "Microsoft.Communication.EmailDeliveryReportReceived",
+        data: { messageId, recipient, sender: source.acsSender, status },
+      },
+      source
+    )!;
+    const entry = await recordVerifiedEvent(webhookId, verified);
+    eventIds.push(entry.id);
+    expect(entry.duplicate).toBe(false);
+    expect(await recordVerifiedEvent(webhookId, verified)).toEqual({
+      id: entry.id,
+      duplicate: true,
+    });
+    expect(
+      await prisma.job.count({
+        where: { uniqueKey: "PROCESS_WEBHOOK_EVENT/" + entry.id },
+      })
+    ).toBe(1);
+    await processWebhookEvent(entry.id);
+    return { id: entry.id };
+  }
+
+  afterAll(async () => {
+    await prisma.job.deleteMany({
+      where: { OR: eventIds.map((id) => ({ payload: { path: ["eventId"], equals: id } })) },
+    });
+    await prisma.emailEvent.deleteMany({ where: { id: { in: eventIds } } });
+  });
+
+  it("matches delayed operation IDs, isolates mismatches and suppresses hard bounces", async () => {
+    const { recipient } = await fixture();
+    const messageId = randomUUID();
+    const where = await report(messageId, recipient.email);
+    expect(await prisma.emailEvent.findUnique({ where })).toMatchObject({
+      reconciliationStatus: "RETRY_PENDING",
+    });
+    await prisma.campaignRecipient.update({
+      where: { id: recipient.id },
+      data: { resendEmailId: "acs:" + messageId },
+    });
+    await processWebhookEvent(where.id);
+    expect(
+      await prisma.campaignRecipient.findUnique({ where: { id: recipient.id } })
+    ).toMatchObject({ deliveryState: "DELIVERED" });
+    const mismatch = await report(messageId, "other@example.com", "Bounced");
+    expect(await prisma.emailEvent.findUnique({ where: mismatch })).toMatchObject({
+      reconciliationStatus: "DEAD_LETTER",
+    });
+    const suppression = { emailNormalized: recipient.emailNormalized };
+    expect(await prisma.suppression.findUnique({ where: suppression })).toBeNull();
+    await report(messageId, recipient.email, "Bounced");
+    expect(await prisma.suppression.findUnique({ where: suppression })).toMatchObject({
+      isActive: true,
+      reason: "HARD_BOUNCE",
+      source: "SYSTEM",
+    });
+  });
+
+  it("reconciles test sends without treating them as campaign sends", async () => {
+    const { campaign, recipient } = await fixture();
+    const messageId = randomUUID();
+    const where = await report(messageId, recipient.email, "Bounced");
+    await prisma.testSendRecord.create({
+      data: {
+        campaignId: campaign.id,
+        campaignVersion: 1,
+        templateVersion: "1",
+        recipientMasked: "r***@example.com",
+        providerEmailId: "acs:" + messageId,
+        success: true,
+        idempotencyKey: randomUUID(),
+        clientRequestId: randomUUID(),
+        createdByUserId: campaign.createdByUserId,
+      },
+    });
+    await processWebhookEvent(where.id);
+    expect(await prisma.emailEvent.findUnique({ where })).toMatchObject({
+      reconciliationStatus: "PROCESSED",
+      campaignRecipientId: null,
+    });
+    expect(
+      await prisma.suppression.findUnique({ where: { emailNormalized: recipient.emailNormalized } })
+    ).toBeNull();
   });
 });

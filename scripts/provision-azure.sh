@@ -22,6 +22,11 @@ done
 
 [[ "${environment_name}" == "dev" || "${environment_name}" == "prod" ]] || usage
 [[ -n "${location}" && -n "${resource_group}" && -f "${parameters_file}" ]] || usage
+# Bootstrap resets existing application settings and credentials. Never run it on this installed site.
+if [[ "$(printf '%s' "${resource_group}" | tr '[:upper:]' '[:lower:]')" == "rg-homix-mkt-dev-centralus" ]]; then
+  echo "Existing Homix marketing site requires scripts/deploy-release.sh with preserved ACS settings." >&2
+  exit 1
+fi
 for command_name in az git openssl curl; do command -v "${command_name}" >/dev/null || { echo "Missing required command: ${command_name}" >&2; exit 1; }; done
 az account show --only-show-errors >/dev/null
 az bicep version >/dev/null
@@ -67,4 +72,4 @@ echo "Image: ${image_tag}"
 echo "Web: https://${web_fqdn}"
 echo "Worker: ${worker_app}"
 echo "Key Vault: ${key_vault_name}"
-echo "Delivery remains disabled. Complete Entra, Resend, DNS, and live-readiness checks before enabling it."
+echo "Delivery remains disabled. Complete Entra, email provider, DNS, and live-readiness checks before enabling it."
