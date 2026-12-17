@@ -38,6 +38,8 @@ export function serializeHttpResponse(res: LoggedResponse) {
   return { statusCode: res.statusCode ?? 0 };
 }
 
+import { portalDigest } from "./routes/digests.js";
+
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
@@ -87,6 +89,7 @@ export function createApp() {
     }
   });
   app.use("/api/public", publicRouter);
+  app.post("/api/integrations/homix/v1/digests", portalDigest);
   app.use("/api/integrations/homix/v1", homixRouter);
   app.get("/unsubscribe", (req, res) => {
     const token = typeof req.query.token === "string" ? req.query.token : "";

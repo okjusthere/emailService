@@ -27,7 +27,7 @@ type Settings = {
 
 // UUIDv8 for the ACS Operation-Id header. Reconciliation uses the same ID as
 // Event Grid. Neither this ID nor Message-ID is a license to replay a timeout.
-function operationId(key: string) {
+export function operationId(key: string) {
   const bytes = createHash("sha256").update("homix:acs:").update(key).digest();
   bytes[6] = (bytes[6]! & 0x0f) | 0x80;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
@@ -47,7 +47,25 @@ function rejected(code: string): ProviderItemResult {
   return { index: 0, accepted: false, code, message: code };
 }
 
-function validMessage(message: ProviderMessage, sender: string, test: boolean) {
+export type DigestKind = "scripts" | "alerts";
+export const digestSenders = {
+  scripts: "daily@campaign.homixny.com",
+  alerts: "alerts@campaign.homixny.com",
+} as const;
+
+const unsubscribeLinks = {
+  scripts:
+    /^<https:\/\/agents\.homixny\.com\/api\/public\/daily-scripts\/unsubscribe\/[a-f0-9-]{36}>$/i,
+  alerts:
+    /^<https:\/\/(?:www\.)?homixny\.com\/api\/listing-alerts\/unsubscribe\/[a-f0-9-]{36}\?locale=(zh|en)>$/i,
+};
+
+function validMessage(
+  message: ProviderMessage,
+  sender: string,
+  test: boolean,
+  digest?: DigestKind
+) {
   const { from, to, replyTo, subject, text, html, headers } = message;
   const address = from.match(/^[^<>]*<([^<>]+)>$/)?.[1] ?? from;
   if (
@@ -65,9 +83,10 @@ function validMessage(message: ProviderMessage, sender: string, test: boolean) {
   return (
     Object.keys(headers).length === 2 &&
     headers["List-Unsubscribe-Post"] === "List-Unsubscribe=One-Click" &&
-    /^<https:\/\/marketing\.homixny\.com\/api\/public\/unsubscribe\/one-click\?token=[\w-]+>$/.test(
-      headers["List-Unsubscribe"] ?? ""
-    )
+    (digest
+      ? unsubscribeLinks[digest]
+      : /^<https:\/\/marketing\.homixny\.com\/api\/public\/unsubscribe\/one-click\?token=[\w-]+>$/
+    ).test(headers["List-Unsubscribe"] ?? "")
   );
 }
 
@@ -93,6 +112,10 @@ export class AzureEmailProvider implements EmailProvider {
     return this.submit(message, options.idempotencyKey, true);
   }
 
+  async sendDigest(kind: DigestKind, message: Omit<ProviderMessage, "from" | "tags">, key: string) {
+    return this.submit({ ...message, from: digestSenders[kind], tags: [] }, key, false, kind);
+  }
+
   async verifyWebhook(): Promise<VerifiedWebhookEvent> {
     // The public Resend endpoint cannot authenticate Azure events.
     throw new Error("ACS_REQUIRES_EVENT_GRID");
@@ -101,7 +124,8 @@ export class AzureEmailProvider implements EmailProvider {
   private async submit(
     message: ProviderMessage,
     key: string,
-    test: boolean
+    test: boolean,
+    digest?: DigestKind
   ): Promise<ProviderItemResult> {
     const { acsEndpoint, acsSender, azureClientId, deliveryMode } = this.settings;
     if (deliveryMode !== "live" || !(Date.parse(this.settings.acsCutoverAt) <= Date.now()))
@@ -111,7 +135,8 @@ export class AzureEmailProvider implements EmailProvider {
       !/^(?:donotreply|listings)@campaign\.homixny\.com$/.test(acsSender)
     )
       return rejected("ACS_CONFIGURATION_INVALID");
-    if (!key.trim() || !validMessage(message, acsSender, test))
+    const sender = digest ? digestSenders[digest] : acsSender;
+    if (!key.trim() || !validMessage(message, sender, test, digest))
       return rejected("ACS_INVALID_MESSAGE");
 
     const id = operationId(key);
@@ -137,7 +162,7 @@ export class AzureEmailProvider implements EmailProvider {
       signal,
     };
     const body = JSON.stringify({
-      senderAddress: acsSender,
+      senderAddress: sender,
       recipients: { to: [{ address: message.to }] },
       replyTo: message.replyTo ? [{ address: message.replyTo }] : undefined,
       content: { subject: message.subject, html: message.html, plainText: message.text },
@@ -173,7 +198,8 @@ export class AzureEmailProvider implements EmailProvider {
         if (!result.success || result.data.id.toLowerCase() !== id) break;
         if (["Failed", "Canceled"].includes(result.data.status)) return rejected("ACS_SEND_FAILED");
         if (result.data.error != null) break;
-        if (result.data.status === "Succeeded")
+        // For digests, Event Grid records final delivery. Reserve polling capacity for campaigns.
+        if (digest || result.data.status === "Succeeded")
           return { index: 0, accepted: true, providerEmailId: `acs:${id}` };
         if (poll === 3) break;
         const seconds = Number(response.headers.get("retry-after") ?? 2);

@@ -5,7 +5,7 @@ import { QueueClient } from "@azure/storage-queue";
 import { config } from "../../config/index.js";
 import { prisma } from "../../db/prisma.js";
 import { logger } from "../../shared/logger.js";
-import { parseAcsEvent, type AcsSource } from "./acsEvents.js";
+import { parseAcsQueueEvent, type AcsSource, type DigestReceipt } from "./acsEvents.js";
 import { recordVerifiedEvent } from "./service.js";
 
 type SubscriptionQueue = Pick<QueueClient, "receiveMessages" | "deleteMessage">;
@@ -47,6 +47,25 @@ async function quarantine(body: string, position: number) {
   logger.warn({ event: "acs_event_rejected" }, "Unrecognized ACS report quarantined");
 }
 
+async function recordDigestReceipt(receipt: DigestReceipt) {
+  // One recipient per operation. Deduplicate redelivery without retaining the original envelope.
+  const { kind, operationId, status, createdAt } = receipt;
+  const webhookId = ["acs", "digest", kind, operationId, status, createdAt.toISOString()].join(":");
+  await prisma.emailEvent.upsert({
+    where: { webhookId },
+    create: {
+      webhookId,
+      eventType: `digest.${kind}.${status}`,
+      providerEmailId: `acs:${operationId}`,
+      eventCreatedAt: createdAt,
+      payload: {},
+      reconciliationStatus: "PROCESSED",
+      processedAt: new Date(),
+    },
+    update: {},
+  });
+}
+
 export async function pollAcsQueue(
   queue: SubscriptionQueue,
   source: AcsSource,
@@ -61,9 +80,10 @@ export async function pollAcsQueue(
     if (signal.aborted) break;
     const { messageText, messageId, popReceipt } = message;
     for (const [index, value] of decodeEvents(messageText).entries()) {
-      const event = parseAcsEvent(value, source);
-      if (event) await recordVerifiedEvent(event.webhookId, event.verified);
-      else await quarantine(messageText, index);
+      const event = parseAcsQueueEvent(value, source);
+      if (!event) await quarantine(messageText, index);
+      else if ("verified" in event) await recordVerifiedEvent(event.webhookId, event.verified);
+      else if ("digest" in event) await recordDigestReceipt(event.digest);
     }
     // Re-delivery after an acknowledgement failure is safe due to the unique webhook id.
     await queue.deleteMessage(messageId, popReceipt, { abortSignal: signal });

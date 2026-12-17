@@ -45,17 +45,49 @@ const interaction = z.object({
 export type AcsSource = { acsSender: string; acsResourceId: string };
 export type AcsEvent = { webhookId: string; verified: VerifiedWebhookEvent };
 
+export type DigestReceipt = {
+  kind: "scripts" | "alerts";
+  operationId: string;
+  status: z.infer<typeof report>["status"];
+  createdAt: Date;
+};
+
+type QueueEvent = AcsEvent | { digest: DigestReceipt } | { ignoreEngagement: true };
+
+export function parseAcsEvent(value: unknown, source: AcsSource): AcsEvent | null {
+  const event = parseAcsQueueEvent(value, source);
+  return event && "verified" in event ? event : null;
+}
+
 // https://learn.microsoft.com/azure/event-grid/communication-services-email-events
 // Only the private Event Grid queue is trusted. Bind reports to this ACS resource and sender.
-export function parseAcsEvent(value: unknown, source: AcsSource): AcsEvent | null {
+export function parseAcsQueueEvent(value: unknown, source: AcsSource): QueueEvent | null {
   const parsed = envelope.safeParse(value);
   if (!parsed.success) return null;
   const { id, topic, eventTime, eventType, data } = parsed.data;
-  if (
-    topic.toLowerCase() !== source.acsResourceId.toLowerCase() ||
-    data.sender !== source.acsSender.toLowerCase()
-  )
+  if (!source.acsResourceId || topic.toLowerCase() !== source.acsResourceId.toLowerCase())
     return null;
+
+  // The two Portal digests share the ACS resource, never the paid campaign audience or analytics.
+  if (
+    data.sender === "daily@campaign.homixny.com" ||
+    data.sender === "alerts@campaign.homixny.com"
+  ) {
+    if (eventType === engagement) {
+      return interaction.safeParse(data).success ? { ignoreEngagement: true } : null;
+    }
+    const result = report.safeParse(data);
+    if (!result.success) return null;
+    return {
+      digest: {
+        kind: data.sender === "daily@campaign.homixny.com" ? "scripts" : "alerts",
+        operationId: data.messageId,
+        status: result.data.status,
+        createdAt: new Date(result.data.deliveryAttemptTimeStamp ?? eventTime),
+      },
+    };
+  }
+  if (data.sender !== source.acsSender.toLowerCase()) return null;
   const webhookId = "acs:" + id;
   const emailId = "acs:" + data.messageId;
 
